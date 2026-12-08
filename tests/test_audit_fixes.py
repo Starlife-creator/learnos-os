@@ -1,5 +1,6 @@
 """审计修复回归测试（P2-2 等批次）：M3 训练竞态、M5 设置被拒字段回传、
 M4 上传同名唯一化、M6 还原全行键并集。"""
+import importlib.util
 import io
 import json
 import sys
@@ -174,6 +175,201 @@ class TestRestoreUnionCols(unittest.TestCase):
                 "SELECT builtin FROM subjects WHERE id = 'subj_b'").fetchone()
         self.assertIsNotNone(row)
         self.assertEqual(row["builtin"], 1)
+
+
+class TestEmbedSsrf(unittest.TestCase):
+    """L1：embed() 必须先过 _check_ai_target，私网目标在未允许本地端点时拒绝。"""
+
+    def test_embed_private_target_rejected(self):
+        import ai_client
+
+        orig = ai_client.get_cached_settings
+        ai_client.get_cached_settings = lambda: {
+            "embedding_model": "m", "model": "m",
+            "api_base": "http://169.254.169.254/v1",
+            "api_key": "k", "allow_local_ai": "0",
+        }
+        try:
+            with self.assertRaises(ValueError):
+                ai_client.embed(["hello"])
+        finally:
+            ai_client.get_cached_settings = orig
+
+
+@unittest.skipUnless(__import__("keystore").crypto_available(),
+                     "cryptography 未安装，跳过")
+class TestPbkdf2Upgrade(unittest.TestCase):
+    """L7：新存 600k 迭代；旧 310k 文件可解密且解锁后自动升级重存。"""
+
+    def setUp(self):
+        import keystore
+
+        self.ks = keystore
+        self._tmp = tempfile.TemporaryDirectory(prefix="ks_", dir=_TEST_TMP_DIR)
+        self._orig_file = keystore.KEY_FILE
+        keystore.KEY_FILE = Path(self._tmp.name) / "keys.enc"
+
+    def tearDown(self):
+        self.ks.KEY_FILE = self._orig_file
+        self._tmp.cleanup()
+
+    def test_new_save_uses_600k(self):
+        self.assertTrue(self.ks.save_key("sk-secret", "pw"))
+        blob = json.loads(self.ks.KEY_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(blob["iter"], 600_000)
+        self.assertEqual(self.ks.load_key("pw"), "sk-secret")
+        self.assertIsNone(self.ks.load_key("wrong"))
+
+    def test_legacy_310k_upgraded_on_unlock(self):
+        import base64
+        import secrets as _secrets
+
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+        salt = _secrets.token_bytes(16)
+        kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32,
+                         salt=salt, iterations=310_000)
+        key = kdf.derive(b"pw")
+        iv = _secrets.token_bytes(12)
+        enc = Cipher(algorithms.AES(key), modes.GCM(iv)).encryptor()
+        ct = enc.update(b"sk-legacy") + enc.finalize()
+        b64 = lambda b: base64.b64encode(b).decode("ascii")
+        self.ks.KEY_FILE.write_text(json.dumps({
+            "v": 1, "salt": b64(salt), "iv": b64(iv),
+            "tag": b64(enc.tag), "ct": b64(ct),
+        }), encoding="utf-8")
+        self.assertEqual(self.ks.load_key("pw"), "sk-legacy")
+        blob = json.loads(self.ks.KEY_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(blob["iter"], 600_000)
+        self.assertEqual(self.ks.load_key("pw"), "sk-legacy")
+
+
+class TestPinnedEgress(unittest.TestCase):
+    """L2：出站解析+校验+连接收成一步，连接只落到已校验 IP。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory(prefix="pinned_", dir=_TEST_TMP_DIR)
+        cls._orig_db = config.DB_PATH
+        config.DB_PATH = Path(cls._tmp.name) / "pinned_test.db"
+        db.DB_PATH = config.DB_PATH
+        db.init_db()
+
+        from http.server import BaseHTTPRequestHandler
+
+        class Echo(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.dumps({"echo": True}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Echo)
+        cls.port = cls.server.server_address[1]
+        cls.thread = Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls._tmp.cleanup()
+        db.DB_PATH = cls._orig_db
+        config.DB_PATH = cls._orig_db
+
+    def test_ip_literal_pinned_to_itself(self):
+        import ai_client
+
+        self.assertEqual(
+            ai_client._resolve_pinned_ips("http://127.0.0.1:9/x"), ["127.0.0.1"])
+
+    def test_post_json_over_hostname_pinned(self):
+        import ai_client
+
+        # 经 localhost 主机名走 getaddrinfo 钉 IP 路径，端到端可用
+        data = ai_client._post_json(
+            f"http://localhost:{self.port}/v1/chat/completions",
+            b"{}", {"Content-Type": "application/json"}, timeout=10)
+        self.assertEqual(data, {"echo": True})
+
+
+def _make_text_pdf(path: Path, text: str) -> None:
+    """生成一个带文本层的最小合法 PDF（供 pdfminer 提取）。"""
+    stream = f"BT /F1 24 Tf 100 700 Td ({text}) Tj ET".encode()
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    for i, body in enumerate(objs, 1):
+        out += f"{i} 0 obj\n".encode() + body + b"\nendobj\n"
+    out += b"trailer << /Root 1 0 R >>\n%%EOF"
+    path.write_bytes(bytes(out))
+
+
+class TestPdfFirstClass(unittest.TestCase):
+    """P1-1：PDF 成为资料导入一等入口（文本层提取 + 扫描版 OCR 降级链）。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="pdf_", dir=_TEST_TMP_DIR)
+        self.dir = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_picker_accepts_pdf(self):
+        html = (Path(__file__).resolve().parent.parent / "static" / "index.html"
+                ).read_text(encoding="utf-8")
+        self.assertIn('id="matFile" accept=".md,.txt,.pdf"', html)
+
+    @unittest.skipUnless(importlib.util.find_spec("pdfminer"),
+                         "pdfminer 未安装，跳过")
+    def test_text_layer_pdf_extracted(self):
+        import rag
+
+        pdf = self.dir / "book.pdf"
+        _make_text_pdf(pdf, "HelloLearnOS")
+        pages = rag._extract_pdf(pdf)
+        self.assertTrue(any("HelloLearnOS" in p for p in pages))
+
+    def test_scanned_pdf_falls_back_to_ocr_chain(self):
+        import types
+
+        import ocr
+        import rag
+
+        pdf = self.dir / "scan.pdf"
+        pdf.write_bytes(b"%PDF-1.4 fake")
+        fake_mod = types.ModuleType("pdfminer.high_level")
+        fake_mod.extract_text = lambda p: ""  # type: ignore[attr-defined]
+        saved = {k: sys.modules.get(k) for k in ("pdfminer", "pdfminer.high_level")}
+        sys.modules["pdfminer"] = types.ModuleType("pdfminer")
+        sys.modules["pdfminer.high_level"] = fake_mod
+        orig_extract = ocr.extract_pdf
+        ocr.extract_pdf = lambda fp: {  # type: ignore[assignment]
+            "pages": [{"page": 1, "text": "扫描识别文本", "confidence": 0.9}],
+            "engine": "paddleocr", "source": "fake"}
+        try:
+            pages = rag._extract_pdf(pdf)
+        finally:
+            ocr.extract_pdf = orig_extract
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+        self.assertEqual(pages, ["扫描识别文本"])
 
 
 if __name__ == "__main__":

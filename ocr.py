@@ -76,12 +76,20 @@ def extract_image(path: str | Path) -> dict[str, Any]:
 
 
 def _extract_text_layer(fp: Path) -> str | None:
-    """pdfminer 文本层（可选）。无依赖或空白 → None。"""
+    """pdfminer 文本层（可选）。无依赖、空白或解析失败 → None（降级 OCR）。
+
+    解析异常（如损坏的 PDF）不得向上抛——否则装有 pdfminer 的环境
+    反而比无依赖环境更脆弱（审计 P1-1 附带加固）。
+    """
     try:
         from pdfminer.high_level import extract_text  # type: ignore
     except ImportError:
         return None
-    out = (extract_text(str(fp)) or "").strip()
+    try:
+        out = (extract_text(str(fp)) or "").strip()
+    except Exception as exc:
+        LOG.warning("PDF 文本层解析失败，降级 OCR: %s", exc)
+        return None
     return out or None
 
 

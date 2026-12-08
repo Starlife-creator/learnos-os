@@ -64,14 +64,24 @@ def _extract_text_file(fp: Path) -> str:
 
 
 def _extract_pdf(fp: Path) -> list[str]:
-    """PDF → 按页文本列表。优先 vendor 内 pdfminer，缺失时抛 ValueError（降级提示）。"""
+    """PDF → 按页文本列表（审计 P1-1：PDF 作为资料导入一等入口）。
+
+    文本层 PDF：pdfminer 直接提取。无文本层（扫描版）或 pdfminer
+    缺失时，降级到 ocr.extract_pdf 的完整链路（渲染 + OCR），其
+    ValueError 自带降级指引；不再在第一步就硬失败。
+    """
+    text = ""
     try:
         from pdfminer.high_level import extract_text  # type: ignore
+        text = extract_text(str(fp)) or ""
     except ImportError:
-        raise ValueError(
-            "PDF 解析需要 pdfminer.six：请放入 vendor/ 目录，或将教材转为 md/txt 再摄取"
-        )
-    return [p for p in (extract_text(str(fp)) or "").split("\n\n") if p.strip()]
+        text = ""
+    if text.strip():
+        return [p for p in text.split("\n\n") if p.strip()]
+    import ocr
+
+    result = ocr.extract_pdf(fp)
+    return [p["text"] for p in result.get("pages", []) if p.get("text")]
 
 
 def _split_chunks(text: str, page: int = 0) -> list[tuple[int, str]]:

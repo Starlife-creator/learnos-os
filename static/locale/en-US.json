@@ -1019,7 +1019,7 @@
   "help.data.t": "Backup & Export",
   "help.data.b": "Export JSON from the Dashboard (problems + hints + reviews); import auto-backs-up the database first. A daily backup lands in backups/ (7 kept). The database is a single local learnos.db — copy it anytime to migrate.",
   "mat.title": "Material Import Wizard (textbook/paper → graph/bank/paper)",
-  "mat.hint": "Upload an md/txt textbook or paper (up to 100MB), or pick an ingested library doc. AI extracts: concept graph, example questions (into bank), paper structure. Segmentation adapts to the model context you configure; long texts are fully covered automatically. Draft preview first — nothing is written until confirmed. Requires AI; without AI only heading-based concept extraction is available.",
+  "mat.hint": "Upload an md/txt/PDF textbook or paper (up to 100MB; scanned PDFs use OCR, optional deps), or pick an ingested library doc. AI extracts: concept graph, example questions (into bank), paper structure. Segmentation adapts to the model context you configure; long texts are fully covered automatically. Draft preview first — nothing is written until confirmed. Requires AI; without AI only heading-based concept extraction is available.",
   "mat.source": "Source",
   "mat.targets": "Targets",
   "mat.tConcepts": "Concept graph",

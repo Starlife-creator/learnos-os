@@ -116,8 +116,17 @@ class TestRag(unittest.TestCase):
         self.assertEqual(status, 400)
 
     def test_rag_open_requires_registered_path(self):
-        status, r = self.request_error("/api/rag/open?path=" + quote("materials/未登记.md"))
+        # 审计 H3 后该端点只允许 POST（有本机副作用）；未登记路径 → 400
+        status, r = self.request_error(
+            "/api/rag/open", "POST", {"path": "materials/未登记.md"})
         self.assertEqual(status, 400)
+        # GET 不再可达（落入静态处理 404，响应是 HTML 故不用 request_error）
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/rag/open?path=" + quote("materials/未登记.md"),
+            headers={"X-Requested-With": "LearnOS"})
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req, timeout=8)
+        self.assertEqual(ctx.exception.code, 404)
 
     def test_docs_list_and_delete(self):
         self._write_note("临时文档.md", "热力学第一定律：内能变化等于热量与做功之和。")
