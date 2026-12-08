@@ -495,17 +495,108 @@ class TestAnkiImport(unittest.TestCase):
 
         data = self.apkg.read_bytes()
         stats = anki_import.import_apkg(data, "physics")
-        self.assertEqual(stats["imported"], 2)
-        self.assertEqual(stats["skipped"]["cloze"], 1)
+        # 2 张 Basic + 1 张 Cloze 展开（P3-1 后 Cloze 不再跳过）
+        self.assertEqual(stats["imported"], 3)
+        self.assertEqual(stats["skipped"]["cloze"], 0)
         with db.db() as conn:
             cues = {r["cue"]: r["answer"] for r in conn.execute(
                 "SELECT cue, answer FROM cards WHERE source = 'anki'")}
         self.assertEqual(cues["法国的首都是哪里？"], "巴黎\n（欧洲）")
         self.assertIn("3×10^8 m/s & 真空中", cues["光速约等于？"])
+        self.assertEqual(cues["水的化学式是 ______"], "H2O")
         # 再次导入：全部判重复
         stats2 = anki_import.import_apkg(data, "physics")
         self.assertEqual(stats2["imported"], 0)
-        self.assertEqual(stats2["duplicates"], 2)
+        self.assertEqual(stats2["duplicates"], 3)
+
+
+class TestClozeSyntax(unittest.TestCase):
+    """P3-1：{{cN::答案(::提示)?}} 语法解析与展开落库。"""
+
+    def test_parse_multi_blank_and_hint(self):
+        import cards
+
+        items = cards.parse_cloze(
+            "光合作用在{{c1::叶绿体}}中进行，产物有{{c2::氧气::气体}}。")
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["answer"], "叶绿体")
+        self.assertIn("______", items[0]["cue"])
+        self.assertIn("氧气", items[0]["cue"])  # 其他编号显示内容
+        self.assertEqual(items[1]["answer"], "氧气")
+        self.assertIn("（气体）", items[1]["cue"])  # 提示附注
+
+    def test_parse_no_cloze_returns_empty(self):
+        import cards
+
+        self.assertEqual(cards.parse_cloze("普通文本没有挖空"), [])
+
+
+class TestBackupMerge(unittest.TestCase):
+    """P2-1：增量合并——新行插入、同主键新者胜、旧者保留、坏校验和拒绝。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory(prefix="merge_", dir=_TEST_TMP_DIR)
+        cls._orig_db = config.DB_PATH
+        config.DB_PATH = Path(cls._tmp.name) / "merge_test.db"
+        db.DB_PATH = config.DB_PATH
+        db.init_db()
+        with db.db() as conn:
+            conn.execute(
+                "INSERT INTO subjects(id, title, builtin, created_at) "
+                "VALUES ('chem', '旧标题', 0, '2026-01-01T00:00:00')")
+
+    @classmethod
+    def tearDownClass(cls):
+        db.close_all_connections()
+        cls._tmp.cleanup()
+        db.DB_PATH = cls._orig_db
+        config.DB_PATH = cls._orig_db
+
+    def _payload(self, tables, sha=False):
+        payload = {"version": 1, "tables": tables}
+        if sha:
+            import hashlib
+            payload["sha256"] = hashlib.sha256(json.dumps(
+                tables, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")).hexdigest()
+        return json.dumps(payload)
+
+    def test_merge_insert_and_newer_wins(self):
+        import backup
+
+        raw = self._payload({"subjects": [
+            {"id": "chem", "title": "新标题", "builtin": 0,
+             "created_at": "2026-06-01T00:00:00"},
+            {"id": "geo", "title": "地理", "builtin": 0,
+             "created_at": "2026-06-01T00:00:00"},
+        ]})
+        result = backup.merge_backup(raw)
+        self.assertEqual(result["merged"]["subjects"]["inserted"], 1)
+        self.assertEqual(result["merged"]["subjects"]["updated"], 1)
+        with db.db() as conn:
+            title = conn.execute(
+                "SELECT title FROM subjects WHERE id = 'chem'").fetchone()[0]
+        self.assertEqual(title, "新标题")
+        # 旧时间戳再合并：保留现行（kept），不回退
+        raw_old = self._payload({"subjects": [
+            {"id": "chem", "title": "更旧标题", "builtin": 0,
+             "created_at": "2025-01-01T00:00:00"},
+        ]})
+        result2 = backup.merge_backup(raw_old)
+        self.assertEqual(result2["merged"]["subjects"]["kept"], 1)
+        with db.db() as conn:
+            title = conn.execute(
+                "SELECT title FROM subjects WHERE id = 'chem'").fetchone()[0]
+        self.assertEqual(title, "新标题")
+
+    def test_merge_rejects_bad_sha(self):
+        import backup
+
+        raw = self._payload({"subjects": []}, sha=True)
+        tampered = raw.replace('"subjects": []', '"subjects": [{"id": "x"}]')
+        with self.assertRaises(ValueError):
+            backup.merge_backup(tampered)
 
 
 if __name__ == "__main__":

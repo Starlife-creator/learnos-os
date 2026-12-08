@@ -546,6 +546,22 @@ async function importData(input) {
   input.value = '';
 }
 
+async function importMerge(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const ok = await confirmDialog(t('merge.confirm'));
+    if (!ok) { input.value = ''; return; }
+    const r = await api('/api/import/merge', { method: 'POST', body: { backup: text } });
+    const ins = Object.values(r.merged || {}).reduce((s, x) => s + (x.inserted || 0), 0);
+    const upd = Object.values(r.merged || {}).reduce((s, x) => s + (x.updated || 0), 0);
+    toast(t('merge.done').replace('{n}', ins).replace('{u}', upd));
+    loadDashboard();
+  } catch(e) { toast(t('merge.fail').replace('{m}', e.message), 'error'); }
+  input.value = '';
+}
+
 async function importAnki(input) {
   const file = input.files && input.files[0];
   if (!file) return;

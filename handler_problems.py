@@ -549,6 +549,26 @@ class ProblemsMixin:
         except ValueError as exc:
             self.json_response({"error": str(exc)}, 400)
 
+    def _handle_backup_merge(self, data) -> None:
+        """增量合并（审计 P2-1）：把另一设备导出的备份合进本机（不清空）。
+
+        鉴权与还原同级（导出令牌）：批量写入整表数据，风险不低于还原。
+        """
+        if not self._guard_export_token():
+            return
+        raw = data.get("backup") if isinstance(data, dict) else None
+        if not isinstance(raw, str) or not raw.strip():
+            self.json_response({"error": "缺少 backup 字段"}, 400)
+            return
+        try:
+            import backup as backup_mod
+            result = backup_mod.merge_backup(raw)
+            auth.audit("merge", ip=self._client_ip(),
+                       detail=f"tables={len(result['merged'])}")  # R5 审计
+            self.json_response({"ok": True, **result})
+        except ValueError as exc:
+            self.json_response({"error": str(exc)}, 400)
+
     def _text_response(self, body: str, content_type: str, filename: str) -> None:
         raw = body.encode("utf-8")
         self.send_response(200)

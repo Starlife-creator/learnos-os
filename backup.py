@@ -281,3 +281,107 @@ def restore_backup(raw: str) -> dict[str, Any]:
     LOG.info("还原完成: %s", counts)
     # C1：向调用方可见的完整性状态（旧格式缺 sha256 时为 unchecked，不再只是静默日志）
     return {"restored": counts, "integrity": integrity, "dropped_columns": dropped_columns}
+
+
+# 时间戳候选列（新旧判定）：按优先级取行内第一个存在的列做字符串比较
+_MERGE_TS_COLUMNS = ("updated_at", "mod", "created_at", "trained_at", "applied_at")
+
+
+def _parse_payload(raw: str) -> tuple[dict[str, Any], str]:
+    """解析并校验备份 JSON（restore/merge 共用）。返回 (tables, integrity)。"""
+    try:
+        payload = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        raise ValueError("备份文件不是合法 JSON")
+    if not isinstance(payload, dict) or payload.get("version") != 1:
+        raise ValueError("备份文件版本不兼容")
+    tables = payload.get("tables")
+    if not isinstance(tables, dict):
+        raise ValueError("备份内容缺失 tables")
+    expect = payload.get("sha256")
+    integrity = "verified"
+    if expect:
+        computed = hashlib.sha256(
+            json.dumps(tables, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        if computed != expect:
+            raise ValueError("备份完整性校验失败（sha256 不匹配，可能损坏或被篡改）")
+    else:
+        integrity = "unchecked"
+    return tables, integrity
+
+
+def merge_backup(raw: str) -> dict[str, Any]:
+    """增量合并（审计 P2-1：文件级同步 v1）。
+
+    与 restore 的整库替换不同，merge 面向「把另一台设备导出的备份
+    合进本机」：按主键逐行判定——不存在则插入；已存在则比较时间戳
+    列（updated_at 等），传入更新者覆盖、否则保留本机行。无主键的表
+    无法安全判定，整表跳过并在结果中列明。删除不传播（单向合并）。
+
+    返回 {"merged": {table: {"inserted":n, "updated":n, "kept":n}},
+          "tables_skipped": [...], "integrity": ...}。
+    """
+    tables, integrity = _parse_payload(raw)
+    merged: dict[str, dict[str, int]] = {}
+    tables_skipped: list[str] = []
+    from db import DB_LOCK as _LOCK
+
+    with _LOCK, db() as conn:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            for t in BACKUP_TABLES:
+                rows_in = tables.get(t, [])
+                if not rows_in:
+                    continue
+                info = conn.execute(f'PRAGMA table_info("{t}")').fetchall()
+                if not info:
+                    tables_skipped.append(t)
+                    continue
+                table_cols = {r[1] for r in info}
+                pk_cols = [r[1] for r in sorted(info, key=lambda r: r[5])
+                           if r[5] > 0]
+                if not pk_cols:
+                    tables_skipped.append(t)
+                    continue
+                counts = {"inserted": 0, "updated": 0, "kept": 0}
+                for r in rows_in:
+                    if not isinstance(r, dict):
+                        continue
+                    cols = [c for c in r.keys() if c in table_cols]
+                    if not all(pk in r for pk in pk_cols):
+                        counts["kept"] += 1
+                        continue
+                    where = " AND ".join(f'"{pk}" = ?' for pk in pk_cols)
+                    existing = conn.execute(
+                        f'SELECT * FROM "{t}" WHERE {where}',
+                        tuple(r[pk] for pk in pk_cols)).fetchone()
+                    values = {c: r[c] for c in cols}
+                    if existing is None:
+                        col_sql = ",".join(f'"{c}"' for c in cols)
+                        ph = ",".join("?" for _ in cols)
+                        conn.execute(
+                            f'INSERT INTO "{t}" ({col_sql}) VALUES ({ph})',
+                            tuple(values[c] for c in cols))
+                        counts["inserted"] += 1
+                        continue
+                    ts_col = next((c for c in _MERGE_TS_COLUMNS
+                                   if c in values and c in existing.keys()), None)
+                    if ts_col and str(values[ts_col]) > str(existing[ts_col]):
+                        set_cols = [c for c in cols if c not in pk_cols]
+                        if set_cols:
+                            set_sql = ",".join(f'"{c}" = ?' for c in set_cols)
+                            conn.execute(
+                                f'UPDATE "{t}" SET {set_sql} WHERE {where}',
+                                tuple(values[c] for c in set_cols)
+                                + tuple(r[pk] for pk in pk_cols))
+                        counts["updated"] += 1
+                    else:
+                        counts["kept"] += 1
+                if any(counts.values()):
+                    merged[t] = counts
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
+    LOG.info("增量合并完成: %s（跳过表 %s）", merged, tables_skipped)
+    return {"merged": merged, "tables_skipped": tables_skipped,
+            "integrity": integrity}

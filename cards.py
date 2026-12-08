@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date
 from typing import Any
 
@@ -26,6 +27,61 @@ import graph
 import trash
 
 _QA_SUFFIX = "请先合上资料，用自己的话解释或默写答案，再翻面对照。"
+
+# Anki 式完形填空语法：{{c1::答案}} 或 {{c1::答案::提示}}
+_CLOZE_RE = re.compile(r"\{\{c(\d+)::(.*?)(?:::([^{}]*))?\}\}", re.DOTALL)
+_CLOZE_BLANK = "______"
+
+
+def parse_cloze(text: str) -> list[dict[str, str]]:
+    """解析 {{cN::答案(::提示)?}} 语法（审计 P3-1），按编号展开为 cloze 卡。
+
+    语义同 Anki：每个不同编号 N 生成一张卡——该编号的挖空替换为
+    ______（有提示时附注），其余编号的挖空直接显示内容；answer 为
+    该编号的挖空内容（同编号多处时取首处）。无合法挖空返回空列表。
+    """
+    matches = list(_CLOZE_RE.finditer(str(text or "")))
+    if not matches:
+        return []
+    numbers = sorted({int(m.group(1)) for m in matches})
+    out: list[dict[str, str]] = []
+    for n in numbers:
+        answer = ""
+        for m in matches:
+            if int(m.group(1)) == n:
+                answer = m.group(2).strip()
+                break
+
+        def _sub(m: re.Match, _n: int = n) -> str:
+            if int(m.group(1)) == _n:
+                hint = (m.group(3) or "").strip()
+                return f"{_CLOZE_BLANK}（{hint}）" if hint else _CLOZE_BLANK
+            return m.group(2)
+
+        cue = _CLOZE_RE.sub(_sub, str(text)).strip()
+        if cue and answer:
+            out.append({"cue": cue, "answer": answer})
+    return out
+
+
+def create_cloze_cards(subject: str, concept_id: int, text: str,
+                       source: str = "manual") -> dict[str, Any]:
+    """把含 {{cN::}} 语法的文本展开落库为多张 cloze 卡。
+
+    重复/泄题的单张跳过并计数（与 Anki 导入同一容错策略），不中断整批。
+    返回 {"ids": [...], "skipped": n}；无合法挖空时 ids 为空。
+    """
+    ids: list[int] = []
+    skipped = 0
+    for item in parse_cloze(text):
+        try:
+            ids.append(create_card(None, subject, concept_id, item["cue"],
+                                   item["answer"], kind="cloze",
+                                   source=source))
+        except ValueError as exc:
+            LOG.info("cloze 展开跳过一张卡: %s", exc)
+            skipped += 1
+    return {"ids": ids, "skipped": skipped}
 
 
 def _due_today() -> str:

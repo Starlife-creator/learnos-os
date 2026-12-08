@@ -22,7 +22,26 @@ class CardsMixin:
         self.json_response({"items": items, "total": len(items)})
 
     def _handle_create_card(self, data: dict[str, Any]) -> None:
-        """POST /api/cards：新建卡，或确认某张 AI/离线草稿（传其 id 即覆盖）。"""
+        """POST /api/cards：新建卡，或确认某张 AI/离线草稿（传其 id 即覆盖）。
+
+        kind=cloze 且 cue 含 {{cN::}} 语法时（审计 P3-1）按编号展开为
+        多张填空卡，answer 字段忽略（语法自带答案）。
+        """
+        cue_in = str(data.get("cue", "") or "")
+        if (str(data.get("kind", "qa") or "qa") == "cloze"
+                and "{{c" in cue_in and not data.get("id")):
+            result = cards.create_cloze_cards(
+                self.subject, _int_or(data.get("concept_id"), 0), cue_in,
+                source=str(data.get("source", "manual") or "manual"))
+            if not result["ids"]:
+                self.json_response(
+                    {"error": "未解析出合法的 {{c1::答案}} 挖空，或全部与已有卡重复"},
+                    400)
+                return
+            self.json_response({"ids": result["ids"],
+                                "created": len(result["ids"]),
+                                "skipped": result["skipped"]})
+            return
         try:
             cid = cards.create_card(
                 card_id=_int_or(data.get("id"), None),

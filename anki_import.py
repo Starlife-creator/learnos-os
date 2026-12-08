@@ -6,8 +6,8 @@
 （source="anki"），新卡立即进入复习队列（due=今天）。
 
 范围与限制（首版）：
-- 仅导入非 Cloze 模型的笔记；Cloze 模型笔记计数跳过（其 {{c1::}}
-  语法需走卡片 cloze 形态，不在 .apkg 基础导入范围内）；
+- Cloze 模型笔记按 {{cN::}} 语法展开为 cloze 卡导入（cards.parse_cloze，
+  审计 P3-1）；无法解析出挖空的 Cloze 笔记计数跳过；
 - 媒体文件（图片/音频）不导入，正文中的 <img>/[sound:] 引用被
   剥离并计数（media_refs），避免悬空引用；
 - 复习历史（revlog）不导入——卡片按新卡重新调度；
@@ -101,19 +101,27 @@ def parse_apkg(data: bytes) -> dict[str, Any]:
     finally:
         conn.close()
 
+    from cards import parse_cloze
+
     cards: list[dict[str, Any]] = []
     skipped = {"cloze": 0, "empty": 0, "media_refs": 0}
     for note in notes:
         model = models.get(str(note["mid"])) or {}
         model_name = str(model.get("name", ""))
         flds = str(note["flds"]).split(_FIELD_SEP)
-        if "cloze" in model_name.lower():
-            skipped["cloze"] += 1
-            continue
         raw_front = flds[0] if flds else ""
         raw_back = flds[1] if len(flds) > 1 else ""
         skipped["media_refs"] += len(_IMG_RE.findall(raw_front + raw_back))
         skipped["media_refs"] += len(_SOUND_RE.findall(raw_front + raw_back))
+        tags = str(note["tags"] or "").strip()
+        if "cloze" in model_name.lower():
+            expanded = parse_cloze(_html_to_text(raw_front))
+            if not expanded:
+                skipped["cloze"] += 1
+                continue
+            for item in expanded:
+                cards.append({**item, "tags": tags, "kind": "cloze"})
+            continue
         cue = _html_to_text(raw_front)
         answer = _html_to_text(raw_back)
         if not cue:
@@ -122,7 +130,8 @@ def parse_apkg(data: bytes) -> dict[str, Any]:
         cards.append({
             "cue": cue,
             "answer": answer,
-            "tags": str(note["tags"] or "").strip(),
+            "tags": tags,
+            "kind": "qa",
         })
     return {"cards": cards, "skipped": skipped}
 
@@ -146,7 +155,7 @@ def import_apkg(data: bytes, subject: str) -> dict[str, Any]:
             continue
         try:
             cards.create_card(None, subject, 0, item["cue"], item["answer"],
-                              kind="qa", source="anki")
+                              kind=item.get("kind", "qa"), source="anki")
             stats["imported"] += 1
         except ValueError as exc:
             # 重复（并发）或泄题检查未过：逐卡跳过，不中断整批

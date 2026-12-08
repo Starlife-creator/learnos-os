@@ -73,7 +73,8 @@ set LEARNOS_PORT=9000 && python app.py
 
 ### 数据备份与迁移
 
-- **一键备份/还原**：设置页「一键备份」导出全库 JSON（覆盖全部 20 张业务表，含题库错题建档/作答记录/学科注册/打卡/评分历史/游戏化等），带 sha256 完整性校验；「还原」先自动备份现库再重建回填。
+- **一键备份/还原**：设置页「一键备份」导出全库 JSON（覆盖全部 28 张业务表，含题库错题建档/作答记录/学科注册/打卡/评分历史/游戏化等），带 sha256 完整性校验；「还原」先自动备份现库再重建回填。
+- **合并同步（文件级跨设备同步）**：设置页「合并同步」可把另一台设备导出的备份 JSON **增量合并**进本机（不清空）：按主键逐行判定，新行插入、同主键按时间戳新者胜；删除不传播。云端实时同步不在当前范围内（见审计 P2-1）。
 - **导出**：概览页「导出数据」生成 `learnos_YYYY-MM-DD.json`（题目 + 提示 + 复习记录）。
 - **导入**：概览页「导入数据」会**先自动备份**当前数据库，再以参数化写入导入，不会造成注入或数据损坏。导入前会弹出确认框。
 
@@ -106,6 +107,13 @@ set LEARNOS_PORT=9000 && python app.py
 - **动态 PWA 清单**：`index.html` 直接引用静态 `static/manifest.json`，另开一个接口供同一份文件是纯粹的第二事实来源。
 
 `/api/material/cards` 不属于此类——它在学习页有真实入口（选中文本 → 卡片草稿 → 确认落库）。
+
+### 内容与维护口径（种子收敛，审计 P2-3）
+
+- **精修学科（3 个）**：物理 / 化学 / 数学——内置注册、种子题库与图谱经过维护，是 README 功能描述的口径对象。
+- **实验种子（约 17 个学科）**：`data/seed_concepts_*.json` 另有生物、历史、地理等学科的概念种子，启动时自动注册为非内置学科（`builtin=0`）。它们是**实验内容**：可用但未经精修背书，质量不作承诺；其生成脚本 `scripts/gen_*.py` 已**冻结**，不再新增学科种子——产品方向是「用你自己的材料」（资料导入 / Anki 导入），而非堆学科数量。
+- **冻结功能**：游戏化（`gamification.py`）与进度包社交分享（`social.py`）保留现状、不再扩张。
+- **可选模块**：AI 口试（`oral.py`）保留为可选模块，未配置 AI 时不影响其余功能，不再扩张。
 
 ## 项目结构
 
@@ -141,10 +149,10 @@ learnos-os/
   oral.py          # AI 口试 / 费曼自评
   exam.py          # 试卷模式
   auth.py / ratelimit.py / validate.py / errors.py / resp.py  # 鉴权、限流、校验、错误与响应
-  gamification.py / social.py / profile.py / ocr.py / keystore.py / backup.py / trash.py / telemetry.py
+  gamification.py / social.py / profile.py / ocr.py / keystore.py / backup.py / anki_import.py / trash.py / telemetry.py
   interop.py / agent_rules.py
   vendor/fsrs/     # 内置 FSRS-6 纯 Python 实现
-  data/            # 三学科种子数据（概念 + 题目）
+  data/            # 种子数据：3 个精修学科（概念 + 题目）+ 约 17 个实验学科（仅概念，见「内容与维护口径」）
   docs/decisions/  # 架构决策记录（ADR）
   static/
     index.html     # 前端主页面
