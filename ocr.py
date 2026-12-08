@@ -27,7 +27,33 @@ def probe() -> dict[str, bool]:
             out[key] = True
         except ImportError:
             pass
+    if out["paddleocr"] and not _paddle_api_compatible():
+        # R2-11：只查 import 查不出 API 不兼容——3.x 在首次调用才抛错。
+        out["paddleocr"] = False
     return out
+
+
+def _paddle_api_compatible() -> bool:
+    """本模块按 PaddleOCR 2.x API 编写（构造参数 use_angle_cls/show_log、
+    .ocr(img, cls=True) 调用、嵌套列表结果解析）；3.x 改为 predict() 且
+    返回 OCRResult 对象。探测到 3.x 时明确判不可用并告警走降级路径，
+    而不是等扫描件 OCR 首次调用时抛错（R2-11）。"""
+    try:
+        import paddleocr
+
+        version = str(getattr(paddleocr, "__version__", "") or "")
+        if not version:
+            from importlib.metadata import version as _dist_version
+
+            version = _dist_version("paddleocr")
+        major = int(version.split(".")[0])
+    except Exception:
+        return True  # 版本读不到时不阻断，保持旧探测语义
+    if major >= 3:
+        LOG.warning("检测到 PaddleOCR %s：3.x API 与本模块不兼容，OCR 判不可用；"
+                    "请 pip install \"paddleocr<3\"", version)
+        return False
+    return True
 
 
 def _paddle() -> Any:
