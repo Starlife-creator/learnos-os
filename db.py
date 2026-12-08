@@ -1086,10 +1086,17 @@ def normalize_subject(subject_id: str) -> str:
 
 
 def subject_exists(subject_id: str) -> bool:
-    with DB_LOCK, db() as conn:
-        return conn.execute(
-            "SELECT 1 FROM subjects WHERE id = ?", (normalize_subject(subject_id),)
-        ).fetchone() is not None
+    """学科是否存在（谓词守卫）：subjects 表尚不存在（如未初始化的库）时
+    返回 False 而非抛 OperationalError（审计 M2）。"""
+    import sqlite3
+
+    try:
+        with DB_LOCK, db() as conn:
+            return conn.execute(
+                "SELECT 1 FROM subjects WHERE id = ?", (normalize_subject(subject_id),)
+            ).fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
 
 
 def init_db() -> None:

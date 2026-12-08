@@ -115,14 +115,26 @@ def _load_params() -> dict[str, object] | None:
 
 
 def _desired_retention(subject: str = "") -> float:
-    """§46.5C：学科分层保持率。学科有专属覆盖则用覆盖，否则回退全局，否则 0.9。"""
+    """§46.5C：学科分层保持率。学科有专属覆盖则用覆盖，否则回退全局，否则 0.9。
+
+    settings 表不可用（如临时库未建表）时不得让异常穿透到调度层——
+    否则 scheduler 会把 FSRS 整体静默降级为 SM-2（审计 M1）。此处捕获
+    sqlite3.Error、落日志并回退默认 0.9，引擎保持 FSRS。
+    """
+    import sqlite3
+
     from db import settings_dict
     key = _retention_key(subject)
     try:
-        value = float(settings_dict().get(key, settings_dict().get(_RETENTION_KEY, "0.9")))
-        return value if 0.75 <= value <= 0.97 else 0.9
+        settings = settings_dict()
+    except sqlite3.Error as exc:
+        LOG.warning("FSRS 保持率读取失败（settings 不可用，用默认 0.9）: %s", exc)
+        return 0.9
+    try:
+        value = float(settings.get(key, settings.get(_RETENTION_KEY, "0.9")))
     except (TypeError, ValueError):
         return 0.9
+    return value if 0.75 <= value <= 0.97 else 0.9
 
 
 def desired_retention(subject: str = "") -> float:

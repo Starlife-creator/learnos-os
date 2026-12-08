@@ -28,6 +28,23 @@ _TEST_TMP_DIR = os.path.join(ROOT, "tests", ".tmp")
 class TestNormalizeSubject(unittest.TestCase):
     """normalize_subject 是学科 id 归一的单一哨兵点，必须稳。"""
 
+    @classmethod
+    def setUpClass(cls):
+        # 自带临时库并播种 biology：原实现依赖运行环境残留的开发库，
+        # 干净环境下 subject_exists 会命中无 subjects 表的库而 ERROR（审计 M2）。
+        cls._tmp = tempfile.TemporaryDirectory(prefix="normsubj_", dir=_TEST_TMP_DIR)
+        cls._orig_db = config.DB_PATH
+        config.DB_PATH = Path(cls._tmp.name) / "normsubj_test.db"
+        db.DB_PATH = config.DB_PATH
+        db.init_db()
+        graph.ensure_seed("biology")
+
+    @classmethod
+    def tearDownClass(cls):
+        db.DB_PATH = cls._orig_db
+        config.DB_PATH = cls._orig_db
+        cls._tmp.cleanup()
+
     def test_lowercase(self):
         self.assertEqual(normalize_subject("Music"), "music")
         self.assertEqual(normalize_subject("BIOLOGY"), "biology")
