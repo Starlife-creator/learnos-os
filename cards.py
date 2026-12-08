@@ -177,18 +177,76 @@ def _norm_dense(text: str) -> str:
     return "".join(str(text or "").split()).casefold()
 
 
+# R2-10：查重索引。旧实现每次 find_duplicate_card 全量拉同学科全部卡在
+# Python 逐行归一化比对（万卡未命中 32 ms），建卡/AI 草稿/Anki 导入逐张
+# 调用 → 批量导入 O(N×M)。改：按学科建「归一化 cue → [id]」内存索引，
+# 一次构建、批量比对 O(1)；索引带库指纹（count/max id），每次查询先
+# 校验指纹，trash 恢复等绕过本模块的写入会被指纹发现并触发重建（应用
+# 内改 cue 的唯一入口 create_card 会显式作废索引，故指纹不含 cue 内容
+# 项）；本模块的 create/delete 则增量维护索引与指纹，避免导入途中重建。
+_DUP_INDEX: dict[str, tuple[tuple[int, int], dict[str, list[int]]]] = {}
+
+
+def _dup_fingerprint(subject: str) -> tuple[int, int]:
+    r = row("SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS mx "
+            "FROM cards WHERE subject = ?", (subject,))
+    return (int(r["n"]), int(r["mx"]))
+
+
+def _dup_index(subject: str) -> dict[str, list[int]]:
+    fp = _dup_fingerprint(subject)
+    cached = _DUP_INDEX.get(subject)
+    if cached is not None and cached[0] == fp:
+        return cached[1]
+    index: dict[str, list[int]] = {}
+    for c in rows("SELECT id, cue FROM cards WHERE subject = ? ORDER BY id", (subject,)):
+        k = _norm_cue(c["cue"])
+        if k:
+            index.setdefault(k, []).append(int(c["id"]))
+    _DUP_INDEX[subject] = (fp, index)
+    return index
+
+
+def _dup_index_add(subject: str, card_id: int, cue: str) -> None:
+    cached = _DUP_INDEX.get(subject)
+    if cached is None:
+        return
+    k = _norm_cue(cue)
+    if k:
+        cached[1].setdefault(k, []).append(int(card_id))
+    _DUP_INDEX[subject] = (_dup_fingerprint(subject), cached[1])
+
+
+def _dup_index_remove(subject: str, card_id: int, cue: str) -> None:
+    cached = _DUP_INDEX.get(subject)
+    if cached is None:
+        return
+    k = _norm_cue(cue)
+    ids = cached[1].get(k)
+    if ids and int(card_id) in ids:
+        ids.remove(int(card_id))
+        if not ids:
+            cached[1].pop(k, None)
+    _DUP_INDEX[subject] = (_dup_fingerprint(subject), cached[1])
+
+
+def _dup_index_drop(subject: str) -> None:
+    _DUP_INDEX.pop(subject, None)
+
+
 def find_duplicate_card(subject: str, cue: str, exclude_id: int | None = None) -> dict[str, Any] | None:
     """C2 先查后写：同学科下 cue 归一化相同的已有卡（含 draft，防草稿重复确认）。
 
     返回重复卡行（含 id/cue/status），无重复返回 None。归一化在应用层做：
-    SQLite NOCASE 排序规则只折叠 ASCII，中文/全角场景必须逐行比对。
+    SQLite NOCASE 排序规则只折叠 ASCII，中文/全角场景必须逐行比对
+    （比对结果经 _dup_index 索引化，见 R2-10）。
     """
     key = _norm_cue(cue)
     if not key:
         return None
-    for c in rows("SELECT id, cue, kind, status FROM cards WHERE subject = ?", (subject,)):
-        if c["id"] != exclude_id and _norm_cue(c["cue"]) == key:
-            return c
+    for dup_id in _dup_index(subject).get(key, []):
+        if dup_id != exclude_id:
+            return row("SELECT id, cue, kind, status FROM cards WHERE id = ?", (dup_id,))
     return None
 
 
@@ -220,30 +278,46 @@ def create_card(card_id: int | None, subject: str, concept_id: int, cue: str, an
         raise ValueError(f"已存在相同正面的卡片 #{dup['id']}（{dup['status']}），请编辑原卡而非重复新建")
     kind = kind if kind in ("qa", "cloze", "note") else "qa"
     s = status if status in ("active", "draft", "disabled") else "active"
+    old_subject = None
+    if card_id:
+        prev = row("SELECT subject FROM cards WHERE id = ?", (card_id,))
+        old_subject = prev["subject"] if prev else None
     with DB_LOCK, db() as conn:
         if card_id:
             conn.execute(
                 "UPDATE cards SET subject = ?, concept_id = ?, kind = ?, cue = ?, answer = ?, "
                 "status = ?, source = ?, due_date = ? WHERE id = ?",
                 (subject, int(concept_id or 0), kind, cue, answer, s, source, _due_today(), card_id))
-            return int(card_id)
-        cur = conn.execute(
-            "INSERT INTO cards(subject, concept_id, kind, cue, answer, status, source, created_at, due_date) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (subject, int(concept_id or 0), kind, cue, answer, s, source, now(), _due_today()))
-        return int(cur.lastrowid)
+            result = int(card_id)
+        else:
+            cur = conn.execute(
+                "INSERT INTO cards(subject, concept_id, kind, cue, answer, status, source, created_at, due_date) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (subject, int(concept_id or 0), kind, cue, answer, s, source, now(), _due_today()))
+            result = int(cur.lastrowid)
+    # R2-10：维护查重索引——新建增量加入；覆盖更新 cue/学科都可能变，
+    # 旧新两边索引一并作废（更新非批量路径，重建成本可接受）。
+    if card_id:
+        if old_subject:
+            _dup_index_drop(old_subject)
+        _dup_index_drop(subject)
+    else:
+        _dup_index_add(subject, result, cue)
+    return result
 
 
 def delete_card(card_id: int) -> bool:
     """D3：删除先入回收站（卡片 + 级联评分日志全量快照），保留期内可原样恢复。"""
     with DB_LOCK, db() as conn:
-        if not conn.execute("SELECT 1 FROM cards WHERE id = ?", (card_id,)).fetchone():
+        existing = conn.execute("SELECT subject, cue FROM cards WHERE id = ?", (card_id,)).fetchone()
+        if not existing:
             return False
         trash.snapshot(conn, "card", card_id, [
             ("cards", "SELECT * FROM cards WHERE id = ?", (card_id,)),
             ("card_reviews", "SELECT * FROM card_reviews WHERE card_id = ?", (card_id,)),
         ])
         conn.execute("DELETE FROM cards WHERE id = ?", (card_id,))  # 评分日志随 FK 级联
+    _dup_index_remove(existing["subject"], card_id, existing["cue"])  # R2-10
     return True
 
 

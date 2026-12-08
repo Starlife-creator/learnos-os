@@ -2,7 +2,7 @@
 
 - 摄取：工作区内 md/txt 直读（UTF-8，GBK 兜底）；PDF 需 vendor 内 pdfminer（可选）。
 - 分块：段落聚合约 500 字，重叠 60 字。
-- 检索：BM25 为主（零依赖）；SQLite FTS5 可用时并行检索合并结果（可选增强）。
+- 检索：SQLite FTS5（trigram 子串）为主；不可用/无命中时 BM25 逐字分词兜底（零依赖）。
 - 溯源：结果携带 source_path + page，点击经 /api/rag/open 打开本地文件。
 """
 from __future__ import annotations
@@ -299,19 +299,46 @@ def _bm25(query: str, k: int = 5) -> list[dict[str, Any]]:
     ]
 
 
+def _fts_terms(query: str) -> list[str]:
+    """构造 FTS5 MATCH 的 OR 词项（已含引号）。
+
+    R2-6：索引侧已改 trigram 分词（db v13/v38），可做子串检索。旧查询
+    侧复用 _tokenize 后按 len>=2 过滤：中文单字 token 恒被滤光、纯中文
+    查询在查库前就返回空集；且当时索引还是 unicode61（整串中文一个
+    token），两种切法都对不齐，FTS 实际失效、永远走纯 Python BM25
+    全量打分。现按原文重组词项：中文连续串整体作短语查询，trigram
+    对 ≥3 字串做子串命中（<3 字由 BM25 的逐字分词兜底）；拉丁词沿用
+    旧规则（小写、len>=2、去停用词）。
+    """
+    terms: list[str] = []
+    for m in re.finditer(r"[A-Za-z0-9_]+|[一-鿿]+", query or ""):
+        tok = m.group(0)
+        if tok[0].isascii():
+            w = tok.lower()
+            if len(w) >= 2 and w not in _STOP:
+                terms.append(f'"{w}"')
+        else:
+            terms.append(f'"{tok}"')
+        if len(terms) >= 8:
+            break
+    return terms
+
+
 def _fts_search(query: str, k: int = 5) -> list[dict[str, Any]]:
     if not _fts_available():
         return []
-    words = [t for t in _tokenize(query) if len(t) >= 2][:8]
-    if not words:
+    terms = _fts_terms(query)
+    if not terms:
         return []
-    q = " OR ".join(f'"{w}"' for w in words)
+    q = " OR ".join(terms)
     try:
+        # FTS5 的 bm25() 返回负分（越负越相关）；取负统一为「越大越好」，
+        # 与 Python BM25 路径的分数方向一致，合并/过滤逻辑无需分辨来源。
         return rows("""
             SELECT c.id AS chunk_id, c.doc_id, c.page, substr(c.content, 1, 300) AS content,
-                   round(bm25(rag_fts), 4) AS score
+                   round(-bm25(rag_fts), 4) AS score
             FROM rag_fts JOIN rag_chunks c ON c.id = rag_fts.rowid
-            WHERE rag_fts MATCH ? ORDER BY score LIMIT ?
+            WHERE rag_fts MATCH ? ORDER BY bm25(rag_fts) LIMIT ?
         """, (q, k))
     except Exception as exc:
         LOG.warning("FTS5 查询失败（降级 BM25）: %s", exc)
@@ -364,23 +391,20 @@ def filter_noise(hits: list[dict[str, Any]], query: str,
 
 
 def search(query: str, k: int = 5) -> list[dict[str, Any]]:
-    """BM25 主 + FTS5 可选；若启用向量检索则三路 RRF 融合。
+    """FTS5 主 + BM25 兜底；若启用向量检索则三路 RRF 融合。
 
-    向量未启用或不可用时静默回落纯词法合并（与旧行为一致），保证零回归。
+    R2-6 前 FTS 分支实际失效，检索恒走纯 Python BM25 全量打分（2 万
+    chunk 热查询 173 ms 且超线性退化）。现 FTS（trigram 子串 + 内置
+    bm25 排序）可用且有命中时直接采用，不再付全量扫描成本；FTS 不可用
+    （旧 SQLite 无 FTS5）或无命中（如 <3 字短查询）时回落 BM25 逐字
+    分词路径，结果口径不变。
     """
-    bm = _bm25(query, k)
     fts = _fts_search(query, k)
     if not embedding_enabled():
-        # 维持现状：BM25 主 + FTS 可选，按 chunk 去重取更优分
-        if not fts:
-            return bm
-        merged: dict[int, dict[str, Any]] = {}
-        for item in bm + fts:
-            cid = item["chunk_id"]
-            cur = merged.get(cid)
-            if cur is None or item.get("score", 0) > cur.get("score", 0):
-                merged[cid] = item
-        return sorted(merged.values(), key=lambda x: -x["score"])[:k]
+        if fts:
+            return fts
+        return _bm25(query, k)
+    bm = _bm25(query, k)
     vec = _vector_search(query, k)
     fused = _rrf_merge([bm, fts, vec])
     return filter_relevant(fused)[:k]

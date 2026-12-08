@@ -441,7 +441,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_rag_chunks_doc ON rag_chunks(doc_id)")
         try:
-            conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS rag_fts USING fts5(content, tokenize='unicode61')")
+            # R2-6：trigram 分词支持中文子串检索；unicode61 把整串中文当
+            # 单个 token，子串/逐字查询都命中不了。旧库由 v38 迁移重建。
+            conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS rag_fts USING fts5(content, tokenize='trigram')")
         except sqlite3.OperationalError:
             LOG.warning("FTS5 不可用，RAG 检索将仅使用 BM25（可选降级）")
         conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (13, ?)", (now(),))
@@ -1000,6 +1002,24 @@ def _migrate(conn: sqlite3.Connection) -> None:
         """)
         conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (37, ?)", (now(),))
         LOG.info("数据库已迁移到 v37 (统一可复习项读模型视图 review_items/review_log)")
+
+    # v38: RAG FTS 改 trigram 分词（R2-6）——unicode61 把整串中文建成单个
+    # token，中文子串查询永远命中不了 rag_fts，FTS 分支实际失效。旧库在此
+    # 按 rag_chunks 全量重建索引；已是 trigram（新库 v13 直接建）则跳过。
+    if current < 38:
+        try:
+            fts_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='rag_fts'").fetchone()
+            if fts_row is None:
+                conn.execute("CREATE VIRTUAL TABLE rag_fts USING fts5(content, tokenize='trigram')")
+            elif "trigram" not in (fts_row[0] or ""):
+                conn.execute("DROP TABLE rag_fts")
+                conn.execute("CREATE VIRTUAL TABLE rag_fts USING fts5(content, tokenize='trigram')")
+                conn.execute("INSERT INTO rag_fts(rowid, content) SELECT id, content FROM rag_chunks")
+        except sqlite3.OperationalError:
+            LOG.warning("FTS5 不可用，RAG 检索将仅使用 BM25（可选降级）")
+        conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (38, ?)", (now(),))
+        LOG.info("数据库已迁移到 v38 (RAG FTS 改 trigram 分词，中文子串可检索)")
 
 
 # 内置三科的中文显示名（title）；user 自定义过的中文 title 不会被覆盖。
