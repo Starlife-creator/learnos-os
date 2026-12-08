@@ -19,7 +19,7 @@ import re
 from datetime import date
 from typing import Any
 
-from config import LOG
+from config import LOG, local_today
 from db import DB_LOCK, db, now, row, rows
 from scheduler import schedule_review
 import fsrs_bridge
@@ -85,7 +85,7 @@ def create_cloze_cards(subject: str, concept_id: int, text: str,
 
 
 def _due_today() -> str:
-    return date.today().isoformat()
+    return local_today().isoformat()
 
 
 def concept_lookup(concept_id: int) -> dict[str, Any] | None:
@@ -126,7 +126,7 @@ def due_cards(subject: str) -> list[dict[str, Any]]:
         it.pop("concept_id", None)
         # 逾期顺延展示：与题目复习一致，逾期久排在前面
         try:
-            overdue = (date.today() - date.fromisoformat(it["due_date"])).days
+            overdue = (local_today() - date.fromisoformat(it["due_date"])).days
         except (ValueError, TypeError):
             overdue = 0
         it["overdue_days"] = max(0, overdue)
@@ -498,7 +498,7 @@ def review_card(card_id: int, rating: int) -> dict[str, Any]:
             "UPDATE cards SET due_date = ?, interval_days = ?, ease_factor = ?, repetition = ?, "
             "state = ?, stability = ?, difficulty = ?, last_review = ? WHERE id = ?",
             (next_due, result.interval_days, result.ease_factor, result.repetition,
-             fs_state, fs_stability, fs_difficulty, date.today().isoformat(), card_id))
+             fs_state, fs_stability, fs_difficulty, local_today().isoformat(), card_id))
     # Phase 2：卡片评分实时回写图谱掌握度（双驱动）
     try:
         graph.update_progress(card["subject"], force=True, entry_point="card",

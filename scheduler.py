@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 
 import fsrs_bridge
-from config import LOG
+from config import LOG, local_today
 from review import compute_review
 
 LONG_OVERDUE_DAYS = 21   # SM-2 支：降级为新学
@@ -50,7 +50,7 @@ def overdue_days(due_date: object, today: date | None = None) -> int:
     due = _parse_day(due_date)
     if due is None:
         return 0
-    return max(0, ((today or date.today()) - due).days)
+    return max(0, ((today or local_today()) - due).days)
 
 
 def schedule_review(
@@ -68,7 +68,7 @@ def schedule_review(
     subject: str = "",
 ) -> ScheduleResult:
     """计算一次复习后的完整调度结果（纯函数，不读写数据库）。"""
-    today = today or date.today()
+    today = today or local_today()
     rating = max(1, min(4, int(rating or 2)))
     prev_interval = max(1, int(prev_interval or 1))
     sm2 = compute_review(rating, prev_interval, float(prev_ease or 2.5), int(prev_repetition or 0))

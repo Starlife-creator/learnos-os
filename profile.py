@@ -9,6 +9,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from db import DB_LOCK, db, row, rows, now
+from config import local_today
 
 _DEFAULTS: dict[str, str] = {
     "explain_depth": "2",      # 讲解深度偏好 1-3
@@ -29,7 +30,7 @@ def _get_all() -> dict[str, str]:
 
 def aggregate() -> dict[str, Any]:
     """实时画像：知识点掌握度 / 错因分布 / 学习节奏 / 目标。"""
-    today = date.today()
+    today = local_today()
     week_ago = (today - timedelta(days=6)).isoformat()
     month_ago = (today - timedelta(days=29)).isoformat()
 
@@ -82,7 +83,7 @@ def snapshot(max_topics: int = 5, max_errors: int = 5) -> str:
     goal = a["goal"]
     goal_line = "未设定"
     if goal["exam_date"]:
-        days = (date.fromisoformat(goal["exam_date"]) - date.today()).days
+        days = (date.fromisoformat(goal["exam_date"]) - local_today()).days
         goal_line = f"考试 {goal['exam_date']}（剩 {days} 天）"
         if goal["exam_target_score"]:
             goal_line += f"，目标 {goal['exam_target_score']}"

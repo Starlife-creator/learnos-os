@@ -12,7 +12,7 @@ import json
 from datetime import date, timedelta
 from typing import Any
 
-from config import LOG
+from config import LOG, local_today
 from db import DB_LOCK, db, now, row, rows
 from ai import get_cached_settings
 from errors import ERROR_TYPE_LABELS, queue_weight
@@ -78,7 +78,7 @@ def queue(subject: str, *, plain: bool = False) -> dict[str, Any]:
             gap_counts[fs["problem_id"]] = max(gap_counts.get(fs["problem_id"], 0), n)
     for item in items:
         item["feynman_gaps"] = gap_counts.get(item["problem_id"], 0)
-    today = date.today()
+    today = local_today()
     items.sort(key=lambda r: (
         -(today - date.fromisoformat(r["due_date"])).days,
         -queue_weight(r["error_type"]),   # M2：空白/概念错(3) > 陷阱(2) > 计算/审题(1) > 执行类(0)
@@ -99,7 +99,7 @@ def queue(subject: str, *, plain: bool = False) -> dict[str, Any]:
 
 def today_summary(subject: str) -> dict[str, Any]:
     """今日复盘摘要（A7）：统计今日复习结果 + 错因分布 + 明早温习建议。"""
-    today = date.today().isoformat()
+    today = local_today().isoformat()
     done = rows("""
         SELECT r.result, p.error_type FROM reviews r JOIN problems p ON p.id = r.problem_id
         WHERE r.completed = 1 AND r.created_at >= ? AND p.subject = ?
@@ -107,7 +107,7 @@ def today_summary(subject: str) -> dict[str, Any]:
     due_tomorrow = row("""
         SELECT COUNT(*) AS count FROM reviews WHERE completed = 0 AND due_date <= ?
         AND problem_id IN (SELECT id FROM problems WHERE subject = ?)
-    """, ((date.today() + timedelta(days=1)).isoformat(), subject)) or {}
+    """, ((local_today() + timedelta(days=1)).isoformat(), subject)) or {}
     done_count = len(done)
     hard = sum(1 for d in done if int(d["result"] or 0) <= 2)
     error_counts: dict[str, int] = {}
@@ -188,4 +188,4 @@ def reschedule(review_id: int) -> None:
     if not review:
         raise ReviewError("复习任务不存在", 404)
     with DB_LOCK, db() as conn:
-        conn.execute("UPDATE reviews SET due_date = ? WHERE id = ?", (date.today().isoformat(), review_id))
+        conn.execute("UPDATE reviews SET due_date = ? WHERE id = ?", (local_today().isoformat(), review_id))

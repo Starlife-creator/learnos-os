@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from typing import Any
 
-from config import LOG
+from config import LOG, local_today
 from db import DB_LOCK, db
 
 _RATING_XP = {1: 1, 2: 3, 3: 8, 4: 15}
@@ -28,7 +28,7 @@ _BADGES: list[tuple[str, str]] = [
 def record(rating: int) -> None:
     """复习完成后累计当日 XP 与题数（幂等由调用方保证一次）。"""
     xp = _RATING_XP.get(max(1, min(4, int(rating))), 1)
-    today = date.today().isoformat()
+    today = local_today().isoformat()
     try:
         with DB_LOCK, db() as conn:
             conn.execute(
@@ -42,7 +42,7 @@ def record(rating: int) -> None:
 
 def state() -> dict[str, Any]:
     """当前游戏化状态：总 XP/题数、今日数据、连续天数、已解锁徽章。"""
-    today = date.today().isoformat()
+    today = local_today().isoformat()
     try:
         rows = _rows("SELECT date, reviews, xp FROM gamification")
     except Exception as exc:
@@ -52,7 +52,7 @@ def state() -> dict[str, Any]:
     total_xp = sum(r["xp"] for r in rows)
     total_reviews = sum(r["reviews"] for r in rows)
     streak = 0
-    cursor = date.today()
+    cursor = local_today()
     while cursor.isoformat() in daily:
         streak += 1
         cursor -= timedelta(days=1)

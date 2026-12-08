@@ -70,6 +70,15 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
 def main() -> None:
     setup_logging()
+    # R2-8：启动即明示业务时区与「今天」，与进程本地日期不一致时告警，
+    # 避免到期日整体平移一天还无声无息。
+    import config as _cfg
+    from datetime import date as _date
+
+    LOG.info("业务时区 %s，今日 %s", _cfg.TZ_NAME, _cfg.local_today().isoformat())
+    if _cfg.local_today() != _date.today():
+        LOG.warning("进程本地日期 %s 与业务时区日期不一致（已按业务时区计算）",
+                    _date.today().isoformat())
     # R2（P1-1 根因）：暴露模式必须显式配置 LEARNOS_API_TOKEN，否则拒绝启动。
     # 绝不静默回退到无认证——「暴露但无 token」曾是可被任意网络客户端写库的头号漏洞。
     if not _check_exposed_token():

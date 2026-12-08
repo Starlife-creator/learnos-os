@@ -414,22 +414,14 @@ def _resolve_material_file(path: str) -> Path:
 
 
 def safe_relative(path: str) -> Path | None:
-    """工作区内相对路径校验（本模块自带版本）。
+    """工作区内相对路径校验。
 
-    与 rag._safe_relative 语义一致，但 APP_DIR 取自调用时的 config.APP_DIR
-    （动态读取），避免模块导入期绑定导致测试重绑/打包重定位失效。
+    R2-9：实现已收敛到 config.safe_join（唯一实现，动态读 APP_DIR，
+    避免导入期绑定导致测试重绑/打包重定位失效），本函数仅作兼容别名。
     """
-    from config import APP_DIR
-    raw = str(path or "").strip()
-    if not raw:
-        return None
-    fp = (APP_DIR / raw).resolve() if not Path(raw).is_absolute() else Path(raw).resolve()
-    try:
-        fp.relative_to(Path(APP_DIR).resolve())
-    except ValueError:
-        LOG.warning("学习台路径越界被拒: %s", raw)
-        return None
-    return fp
+    import config
+
+    return config.safe_join(path, log_label="学习台路径")
 
 
 def _wiki_map(subject: str) -> dict[str, str]:

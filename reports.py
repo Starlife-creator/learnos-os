@@ -9,7 +9,7 @@ import bisect
 from datetime import date, timedelta
 from typing import Any
 
-from config import LOG
+from config import LOG, local_today
 from db import DB_LOCK, db, row, rows
 import fsrs_bridge
 from mastery import level_to_unit
@@ -41,7 +41,7 @@ def streak(subject: str = "physics") -> int:
     if not days:
         return 0
     streak = 0
-    cur = date.today()
+    cur = local_today()
     # 今天无活动则从昨天往前数
     if cur.isoformat() not in days:
         cur = cur - timedelta(days=1)
@@ -54,7 +54,7 @@ def streak(subject: str = "physics") -> int:
 def weekly_report(subject: str = "physics") -> dict[str, Any]:
     """D5 学习日志周报：本周 vs 上周变化 + 模板建议（零依赖，AI 可选）。"""
     from datetime import date, timedelta
-    today = date.today()
+    today = local_today()
     week_start = today - timedelta(days=today.weekday())
     prev_start = week_start - timedelta(days=7)
     try:
@@ -102,7 +102,7 @@ def weekly_report(subject: str = "physics") -> dict[str, Any]:
 def monthly_report(subject: str = "physics") -> dict[str, Any]:
     """近 30 天周期报告：复习/新增/保持率/错因分布/活跃天数 + 模板建议（零依赖）。"""
     from datetime import date, timedelta
-    today = date.today()
+    today = local_today()
     month_start = today - timedelta(days=29)
     prev_start = month_start - timedelta(days=30)
     prev_end = month_start - timedelta(days=1)
@@ -208,7 +208,7 @@ def north_star(subject: str = "physics", days: int = 30) -> dict[str, Any]:
     ADR 0013：样本取自 review_log 视图，**题目与卡片同一口径**（复习行为不分类型）。
     """
     window = max(1, min(int(30 if days is None else days), 365))
-    since = (date.today() - timedelta(days=window - 1)).isoformat()
+    since = (local_today() - timedelta(days=window - 1)).isoformat()
     target = fsrs_bridge.desired_retention(subject)
     # 取全部完成复习（不限窗口）：窗口内第一条也要知道「前次」才能算 elapsed。
     log = rows("""
@@ -333,7 +333,7 @@ def forget_predict(subject: str = "physics") -> dict[str, Any]:
         FROM review_items
         WHERE subject = ? AND due_date <= ?
         ORDER BY due_date ASC
-    """, (subject, (date.today() + timedelta(days=1)).isoformat()))
+    """, (subject, (local_today() + timedelta(days=1)).isoformat()))
     if not soon:
         return {"count": 0, "high_risk": 0, "medium_risk": 0, "avg_r": None, "top": []}
     values = []
@@ -398,7 +398,7 @@ def today_tasks(subject: str = "physics") -> list[dict[str, Any]]:
         from profile import aggregate
         goal = aggregate().get("goal", {}) or {}
         if goal.get("exam_date"):
-            days = (date.fromisoformat(goal["exam_date"]) - date.today()).days
+            days = (date.fromisoformat(goal["exam_date"]) - local_today()).days
             if 0 <= days <= 14:
                 tasks.append({
                     "kind": "exam",
@@ -416,8 +416,8 @@ def pressure_index(subject: str = "physics") -> dict[str, Any]:
     ADR 0013：口径为「全部可复习项」（题目 + 卡片）。附带 by_type 拆分，方便 UI
     说明「这 N 项里有多少是卡片」——卡片在卡片页复习，与复习页队列不是同一个入口。
     """
-    today = date.today().isoformat()
-    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    today = local_today().isoformat()
+    tomorrow = (local_today() + timedelta(days=1)).isoformat()
     breakdown = rows("""
         SELECT item_type,
                SUM(CASE WHEN due_date < ? THEN 1 ELSE 0 END) AS overdue,
@@ -460,7 +460,7 @@ def error_trend(subject: str = "physics") -> list[dict[str, Any]]:
         from errors import ERROR_TYPE_LABELS
     except Exception:
         ERROR_TYPE_LABELS = {}
-    month_ago = (date.today() - timedelta(days=29)).isoformat()
+    month_ago = (local_today() - timedelta(days=29)).isoformat()
     recent_rows = rows("""
         SELECT error_type, COUNT(*) AS count FROM problems
         WHERE subject = ? AND error_type <> '' AND error_type <> '待诊断' AND created_at >= ?
@@ -518,7 +518,7 @@ def error_distribution(subject: str = "physics") -> list[dict[str, Any]]:
 
 def trend_data(subject: str = "physics") -> dict[str, Any]:
     log = rows("SELECT day, avg_mastery, count FROM mastery_log WHERE subject = ? ORDER BY id DESC LIMIT 60", (subject,))
-    week_ago = (date.today() - timedelta(days=7)).isoformat()
+    week_ago = (local_today() - timedelta(days=7)).isoformat()
     summary = row("""
         SELECT COUNT(*) AS week_reviews,
                COALESCE(ROUND(AVG(CASE WHEN rating >= 3 THEN 1.0 ELSE 0 END) * 100, 0), 0) AS week_accuracy
@@ -537,7 +537,7 @@ def trend_data(subject: str = "physics") -> dict[str, Any]:
 
 def analytics_data(subject: str = "physics") -> dict[str, Any]:
     """D4 复习面展开：未来 7 天压力 / 卡组健康度 / 近 30 天复习记录。"""
-    today = date.today()
+    today = local_today()
     # 未来 7 天复习压力（按天）
     due_series: list[dict[str, Any]] = []
     for i in range(7):
@@ -662,7 +662,7 @@ def telemetry_summary() -> dict[str, Any]:
 
 def dashboard(subject: str = "physics") -> dict[str, Any]:
     """仪表盘聚合：统计 + 趋势/分析/错因 + 队列下一步 + 游戏化/遥测/周报。"""
-    today = date.today().isoformat()
+    today = local_today().isoformat()
     subj = subject
     stats = row("""
         SELECT COUNT(*) AS total,
@@ -734,7 +734,7 @@ def progress(subject: str = "physics") -> dict[str, Any]:
     对抗 85% 三周流失：让「努力→可见进步→奖励→回返」的循环每会话可呈现。
     """
     subj = subject
-    today = date.today().isoformat()
+    today = local_today().isoformat()
     stats = row("""
         SELECT COUNT(*) AS total,
                COALESCE(AVG(mastery), 0) AS avg_mastery,

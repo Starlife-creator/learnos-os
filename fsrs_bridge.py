@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from config import APP_DIR, LOG
+from config import APP_DIR, LOG, local_today
 from db import now
 
 _VENDOR_DIR = Path(__file__).resolve().parent / "vendor" / "fsrs"
@@ -132,7 +132,8 @@ def _load_params() -> dict[str, object] | None:
 # R2-4：保持率与 Scheduler 的进程内缓存。旧行为下每次算 R 都经
 # _scheduler() → _desired_retention() → settings_dict() 全表扫一遍 settings
 # 并新建 Scheduler（一次 due_cards 6000 卡 = 6001 条 SQL）。保持率的唯一
-# 写入口是 set_desired_retention，它会主动失效这两个缓存；TTL 仅作兜底。
+# 写入口是 set_desired_retention，它会主动失效这两个缓存；整表重写
+# settings 的 backup 恢复/合并路径也挂了同一失效钩子；TTL 仅作兜底。
 _RETENTION_TTL = 30.0
 _RETENTION_CACHE: dict[str, tuple[float, float]] = {}  # subject -> (value, monotonic ts)
 _SCHEDULER_CACHE: dict[tuple[str, float, tuple[float, ...]], Scheduler] = {}
@@ -259,7 +260,7 @@ def compute_fsrs_review(
     last_review（ISO 日期，可选）：上次复习日期，FSRS 据此计算真实检索率 R 来更新稳定性；
     不传时对已有记忆态的卡按「准时复习」估算（today - prev_interval）。
     """
-    today = today or date.today()
+    today = today or local_today()
     card = _state_to_card(state, stability, difficulty, prev_interval)
     scheduler = _scheduler(subject)
     review_dt = datetime.combine(today, datetime.min.time(), tzinfo=timezone.utc)
@@ -312,7 +313,7 @@ def retrievability(
     """P0：预测该卡今天的检索概率 R（0-1）。无 FSRS → 用 SM-2 间隔近似。
     subject 用于 §46.5C 学科分层保持率。
     """
-    current = current or date.today()
+    current = current or local_today()
     if not _FSRS_AVAILABLE:
         return 0.0
     try:

@@ -24,7 +24,7 @@ import reports
 
 _TMP = Path(__file__).resolve().parent / ".tmp"
 _TMP.mkdir(exist_ok=True)
-TODAY = date.today()
+TODAY = config.local_today()  # R2-8：与生产代码同一业务日期入口
 
 # 数据集规模（改数据集时同步改这里，让口径断言保持可读）
 ITEMS = 5       # 3 道题 + 2 张 active 闪卡（停用卡不算可复习项）

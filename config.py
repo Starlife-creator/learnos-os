@@ -6,12 +6,32 @@ import os
 import re
 import secrets
 import sys
+import zoneinfo
+from datetime import date, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
 # ── 日志器（必须先于其它使用，避免 NameError）──
 LOG = logging.getLogger("learnos")
+
+# ── 时区（R2-8）──
+# 「今天」是到期/连签/报告的全局锚点，此前各模块直接取进程本地日期：
+# 打包版/计划任务以 UTC 或异地时区启动时，全体到期日会
+# 整体平移一天。统一从 LEARNOS_TZ（缺省 Asia/Shanghai）取日期，进程
+# 时区不再影响业务日期。名字非法时回退缺省并告警，不让配置错误拦启动。
+TZ_NAME = os.environ.get("LEARNOS_TZ", "Asia/Shanghai").strip() or "Asia/Shanghai"
+try:
+    TZ = zoneinfo.ZoneInfo(TZ_NAME)
+except Exception:
+    LOG.warning("LEARNOS_TZ=%r 无法识别，回退 Asia/Shanghai", TZ_NAME)
+    TZ_NAME = "Asia/Shanghai"
+    TZ = zoneinfo.ZoneInfo(TZ_NAME)
+
+
+def local_today() -> date:
+    """业务意义上的「今天」（LEARNOS_TZ 时区日期），全局唯一入口。"""
+    return datetime.now(TZ).date()
 
 BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
@@ -50,6 +70,32 @@ MODEL_ENV = os.environ.get("LEARNOS_MODEL", "").strip()
 # 日志文件可用 LEARNOS_LOG 覆盖（测试指向 tests/.tmp/test.log，避免污染真实运行日志）
 LOG_FILE = Path(os.environ.get("LEARNOS_LOG", "") or (APP_DIR / "learnos.log"))
 MEDIA_DIR = APP_DIR / "media"
+
+
+def safe_join(path: str, *, root: Path | None = None, require_file: bool = False,
+              log_label: str = "路径") -> Path | None:
+    """路径越界校验的唯一实现（R2-9 收敛，此前 rag/learn/handler_problems
+    三份实现细节已分叉）。
+
+    语义：空 → None；相对路径按 root 拼接、绝对路径直接解析；解析后
+    必须仍位于 root 内，否则记日志并返回 None。root 缺省为调用时的
+    APP_DIR（动态读取，测试重绑/打包重定位不失效）；require_file 时
+    还须是已存在的文件。调用方特有的附加约束（如 media 前缀、反斜杠
+    归一化）留在调用方预处理，本函数只管「拼接 + 围栏」。
+    """
+    raw = str(path or "").strip()
+    if not raw:
+        return None
+    base = Path(root).resolve() if root is not None else Path(APP_DIR).resolve()
+    fp = (base / raw).resolve() if not Path(raw).is_absolute() else Path(raw).resolve()
+    try:
+        fp.relative_to(base)
+    except ValueError:
+        LOG.warning("%s越界被拒: %s", log_label, raw)
+        return None
+    if require_file and not fp.is_file():
+        return None
+    return fp
 
 
 # 已知密钥值精确脱敏注册表（P2 加固，形状正则的兜底）：

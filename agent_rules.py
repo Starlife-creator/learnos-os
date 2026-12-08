@@ -13,7 +13,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
-from config import LOG
+from config import LOG, local_today
 from db import row, rows
 
 # 规则优先级档位
@@ -24,7 +24,7 @@ P_LOW = 35
 
 
 def _ctx(subject: str) -> dict[str, Any]:
-    today = date.today().isoformat()
+    today = local_today().isoformat()
     stats = row(
         "SELECT COUNT(*) AS total, COALESCE(AVG(mastery),0) AS avg_mastery, "
         "COALESCE(SUM(CASE WHEN mastery>=4 THEN 1 ELSE 0 END),0) AS mastered "

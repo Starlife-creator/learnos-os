@@ -109,6 +109,49 @@ class TestBackup(unittest.TestCase):
         with self.assertRaises(ValueError):
             backup.restore_backup(json.dumps({"version": 99}))
 
+    def test_restore_preserves_autoincrement_sequence(self):
+        """R2-14：删行后导出→恢复，新插入不得复用已删行的 id。"""
+        from db import now
+
+        with db.db() as conn:
+            cur = conn.execute(
+                "INSERT INTO problems(title, course, topic, content, mastery, created_at, updated_at) "
+                "VALUES ('序列题', '力学', '动量', '内容', 1, ?, ?)", (now(), now()))
+            first_id = int(cur.lastrowid)
+            conn.execute("DELETE FROM problems WHERE id = ?", (first_id,))
+        payload = backup.export_backup()
+        self.assertGreaterEqual(payload["sequences"].get("problems", 0), first_id)
+        backup.restore_backup(json.dumps(payload))
+        with db.db() as conn:
+            cur = conn.execute(
+                "INSERT INTO problems(title, course, topic, content, mastery, created_at, updated_at) "
+                "VALUES ('序列题二', '力学', '动量', '内容', 1, ?, ?)", (now(), now()))
+            second_id = int(cur.lastrowid)
+        self.assertGreater(second_id, first_id, "恢复后新行复用了已删行 id")
+        with db.db() as conn:  # 清理本用例留下的行，避免污染同类后续用例
+            conn.execute("DELETE FROM problems WHERE id = ?", (second_id,))
+
+    def test_restore_reports_absent_tables(self):
+        """R2-14：备份缺整表时结果须明示 tables_absent，不再与空表混淆。"""
+        payload = backup.export_backup()
+        payload["tables"].pop("settings", None)
+        payload.pop("sha256", None)  # 改动 tables 后校验和失效，走旧格式路径
+        result = backup.restore_backup(json.dumps(payload))
+        self.assertIn("settings", result["tables_absent"])
+
+    def test_merge_rejects_bad_payloads(self):
+        """R2-13：merge 与 restore 共用的 _parse_payload 拒绝分支。"""
+        with self.assertRaises(ValueError):
+            backup.merge_backup("not json")
+        with self.assertRaises(ValueError):
+            backup.merge_backup(json.dumps({"version": 99, "tables": {}}))
+        with self.assertRaises(ValueError):
+            backup.merge_backup(json.dumps({"version": 1}))
+        tampered = backup.export_backup()
+        tampered["tables"]["problems"] = [{"id": 999999, "title": "篡改"}]
+        with self.assertRaises(ValueError):
+            backup.merge_backup(json.dumps(tampered))
+
     def test_restore_reenables_foreign_keys(self):
         """B1 回归：还原后同线程连接的 FK 必须恢复为 ON（事务内 PRAGMA 是静默 no-op）。"""
         status, r = self.request(f"/api/export/backup?token={self._challenge_token()}")

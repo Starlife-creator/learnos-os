@@ -12,7 +12,7 @@ import shutil
 from datetime import date, timedelta
 from typing import Any
 
-from config import APP_DIR
+from config import APP_DIR, local_today
 from db import DB_LOCK, db, now, row, rows
 import db as db_module  # 模块引用：`db` 已被函数遮蔽，需用模块访问实时 DB_PATH
 from domain_errors import DomainError
@@ -243,7 +243,7 @@ def create(subject: str, data: dict[str, Any]) -> int:
         problem_id = int(cursor.lastrowid)
         conn.execute(
             "INSERT INTO reviews(problem_id, due_date, interval_days, created_at) VALUES (?, ?, 1, ?)",
-            (problem_id, (date.today() + timedelta(days=1)).isoformat(), stamp),
+            (problem_id, (local_today() + timedelta(days=1)).isoformat(), stamp),
         )
     if not concept_csv:
         graph.bind_problem(problem_id)
@@ -447,7 +447,7 @@ def log_mastery(conn: Any, subject: str = "physics") -> None:
     """记录当日学科掌握度均值，每天每学科保留一条（供趋势图）。"""
     r = conn.execute("SELECT AVG(mastery) AS a, COUNT(*) AS c FROM problems WHERE subject = ?", (subject,)).fetchone()
     avg = round(r["a"] or 0, 2)
-    today = date.today().isoformat()
+    today = local_today().isoformat()
     conn.execute("DELETE FROM mastery_log WHERE day = ? AND subject = ?", (today, subject))
     conn.execute(
         "INSERT INTO mastery_log(day, avg_mastery, count, subject) VALUES (?, ?, ?, ?)",

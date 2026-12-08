@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
 
-from config import DB_PATH, SCHEMA, DEFAULT_SETTINGS, LOG
+from config import DB_PATH, SCHEMA, DEFAULT_SETTINGS, LOG, TZ
 
 _SQL_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -52,7 +52,10 @@ _CONN_REAP_THRESHOLD = 8
 
 
 def now() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+    # R2-8：时间戳统一按业务时区（config.TZ）生成、仍存 naive ISO 串，
+    # 与 local_today() 的日期锚点自洽；进程时区不再污染 created_at 等
+    # 按日期前缀过滤的字段。
+    return datetime.now(TZ).replace(tzinfo=None).isoformat(timespec="seconds")
 
 
 # 生产级 PRAGMA（§1.3/§16.1）：在 journal_mode=WAL 之后统一追加。

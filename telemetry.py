@@ -5,7 +5,7 @@ import time
 from datetime import date, timedelta
 from typing import Any
 
-from config import LOG
+from config import LOG, local_today
 from db import DB_LOCK, db, now
 
 _RETENTION_DAYS = 90  # 滚动清理：保留 90 天（防数据膨胀）
@@ -29,7 +29,7 @@ def record(route: str = "", model: str = "", latency_ms: int = 0,
                 (now(), route[:64], model[:64], int(latency_ms), int(tokens),
                  1 if ok else 0, error_kind[:32], int(cached)),
             )
-            cutoff = (date.today() - timedelta(days=_RETENTION_DAYS)).isoformat()
+            cutoff = (local_today() - timedelta(days=_RETENTION_DAYS)).isoformat()
             conn.execute("DELETE FROM ai_telemetry WHERE ts < ?", (cutoff,))
     except Exception as exc:
         LOG.debug("遥测写入失败（可忽略）: %s", exc)
@@ -37,7 +37,7 @@ def record(route: str = "", model: str = "", latency_ms: int = 0,
 
 def summary() -> dict[str, Any]:
     """近 7 天遥测摘要：调用数/失败率/平均延迟/token/缓存命中率/慢请求 TOP3 路由。"""
-    week_ago = (date.today() - timedelta(days=7)).isoformat()
+    week_ago = (local_today() - timedelta(days=7)).isoformat()
     try:
         rows = _rows("""
             SELECT COUNT(*) AS calls, SUM(ok) AS ok_count, AVG(latency_ms) AS avg_latency,

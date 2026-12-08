@@ -22,7 +22,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from config import LOG, BUNDLE_ROOT
+from config import LOG, BUNDLE_ROOT, local_today
 from db import db, now, row, rows, DB_LOCK
 from mastery import level_to_unit
 import trash
@@ -779,7 +779,7 @@ def next_step(subject: str = "physics") -> dict[str, Any]:
     due = row(
         "SELECT COUNT(*) AS count FROM reviews WHERE completed = 0 AND due_date <= ? "
         "AND problem_id IN (SELECT id FROM problems WHERE subject = ?)",
-        (date.today().isoformat(), subject)) or {}
+        (local_today().isoformat(), subject)) or {}
     if int((due or {}).get("count") or 0) > 0:
         queue.append({"action": "review", "page": "review",
                       "label_key": "queue.reviewDue", "n": int(due["count"])})

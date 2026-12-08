@@ -39,18 +39,12 @@ def _freq(tokens: list[str]) -> dict[str, int]:
 
 
 def _safe_relative(path: str) -> Path | None:
-    """校验路径在工作区内（APP_DIR 内），返回解析后的 Path。"""
-    raw = str(path or "").strip()
-    if not raw:
-        return None
-    fp = (APP_DIR / raw).resolve() if not Path(raw).is_absolute() else Path(raw).resolve()
-    root = APP_DIR.resolve()
-    try:
-        fp.relative_to(root)
-    except ValueError:
-        LOG.warning("RAG 摄取路径越界被拒: %s", raw)
-        return None
-    return fp
+    """校验路径在工作区内（APP_DIR 内），返回解析后的 Path。
+
+    R2-9：实现已收敛到 config.safe_join（唯一实现，动态读 APP_DIR），
+    本函数仅作兼容别名（handler_material/material 等多处按名引用）。
+    """
+    return config.safe_join(path, log_label="RAG 摄取路径")
 
 
 def _extract_text_file(fp: Path) -> str:

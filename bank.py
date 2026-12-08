@@ -16,7 +16,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-from config import LOG
+from config import LOG, local_today
 from db import DB_LOCK, db, now, rows
 from mastery import set_problem_mastery
 
@@ -462,7 +462,7 @@ def _ensure_problem(conn: Any, item: dict[str, Any], error_type: str = "待诊�
     existing = conn.execute(
         "SELECT problem_id FROM bank_problems WHERE qid = ?", (item["id"],)
     ).fetchone()
-    due = (date.today() + timedelta(days=1)).isoformat()
+    due = (local_today() + timedelta(days=1)).isoformat()
     if existing:
         pid = int(existing[0])
         # 再次答错：掌握度回到 1，且若无待复习任务则补排一次

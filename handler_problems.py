@@ -482,14 +482,17 @@ class ProblemsMixin:
 
     @staticmethod
     def _media_file(rel: str) -> Path | None:
-        """校验 media/ 相对路径并返回工作区内文件路径（防目录穿越）。"""
+        """校验 media/ 相对路径并返回工作区内文件路径（防目录穿越）。
+
+        R2-9：围栏逻辑收敛到 config.safe_join——剥掉 media/ 前缀后以
+        media 目录为根做拼接+围栏+文件存在校验；前缀要求与反斜杠
+        归一化是本调用点特有约束，留在本地预处理。
+        """
         rel = str(rel or "").strip().replace("\\", "/")
         if not rel.startswith("media/"):
             return None
-        fp = (_media_dir().parent / rel).resolve()
-        if _media_dir().resolve() not in fp.parents and fp.parent != _media_dir().resolve():
-            return None
-        return fp if fp.is_file() else None
+        return _config.safe_join(rel[len("media/"):], root=_media_dir(),
+                                 require_file=True, log_label="media 路径")
 
     def _handle_export(self) -> None:
         """只读导出。?format=json|anki-csv|ics|csv|md（默认 json）。需导出令牌（§16.6）。"""

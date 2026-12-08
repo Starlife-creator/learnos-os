@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from db import DB_LOCK, db, rows, now, close_all_connections
-from config import APP_DIR, LOG
+from config import APP_DIR, LOG, local_today
 
 BACKUP_TABLES = [
     "concepts",
@@ -97,6 +97,7 @@ def _prune_trash(max_age_days: int = 30) -> None:
 
 def export_backup() -> dict[str, Any]:
     data: dict[str, list[dict[str, Any]]] = {}
+    sequences: dict[str, int] = {}
     with db() as conn:
         for t in BACKUP_TABLES:
             exists = conn.execute(
@@ -104,6 +105,14 @@ def export_backup() -> dict[str, Any]:
             ).fetchone()
             if exists:
                 data[t] = [dict(r) for r in conn.execute(f'SELECT * FROM "{t}"').fetchall()]
+        # R2-14：AUTOINCREMENT 序列一并快照。只回填数据行时新库的
+        # sqlite_sequence 从 max(id) 重新起步，已删行的 id 会被复用并与
+        # 历史引用（回收站快照/外部链接）相撞；恢复侧据此抬升序列。
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'"
+        ).fetchone():
+            sequences = {str(r[0]): int(r[1]) for r in
+                         conn.execute("SELECT name, seq FROM sqlite_sequence")}
     # 完整性校验（P4a）：对"导出表数据"做规范化序列化后计算 sha256。
     # 规范化约定（sort_keys + separators）必须与 restore_backup 的校验侧完全一致，
     # 否则二次序列化不一致会误报。C1 定位澄清：无密钥校验和只防**损坏**不防**篡改**
@@ -113,6 +122,7 @@ def export_backup() -> dict[str, Any]:
         "version": 1,
         "exported_at": now(),
         "tables": data,
+        "sequences": sequences,
         "sha256": hashlib.sha256(tables_bytes).hexdigest(),
     }
 
@@ -133,7 +143,7 @@ def auto_backup_if_due() -> Path | None:
     from db import DB_PATH as _db_path
     backups_dir = APP_DIR / "backups"
     backups_dir.mkdir(parents=True, exist_ok=True)
-    today = date.today().isoformat()
+    today = local_today().isoformat()
     pattern = f"auto_{today}_*.db"
     if any(backups_dir.glob(pattern)):
         return None
@@ -171,6 +181,11 @@ def restore_backup(raw: str) -> dict[str, Any]:
     tables = payload.get("tables")
     if not isinstance(tables, dict):
         raise ValueError("备份内容缺失 tables")
+    # R2-14：区分「备份里根本没有这张表」与「表为空」——旧逻辑两者都按
+    # 空表静默回填（如 settings 缺失会被默认值悄悄填满，无从察觉）。
+    tables_absent = [t for t in BACKUP_TABLES if t not in tables]
+    if tables_absent:
+        LOG.warning("备份缺失整表（按空表还原）: %s", tables_absent)
 
     # 完整性校验（P4a / C1 定位澄清）：sha256 是**无密钥校验和，只防损坏不防篡改**——
     # 能改 tables 的攻击者同样能重算/删除 sha256。防篡改属触发式增强（暴露模式常态化时
@@ -278,9 +293,48 @@ def restore_backup(raw: str) -> dict[str, Any]:
         with db() as conn:
             assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 0
             conn.execute("PRAGMA foreign_keys = ON")
+        # R2-14：抬升 AUTOINCREMENT 序列到 max(备份序列, 回填后 max(id),
+        # 新库现有序列)，杜绝已删行 id 复用；旧备份无 sequences 字段时
+        # 按 max(id) 推导（行为与此前一致但显式化）。
+        raw_sequences = payload.get("sequences")
+        saved_sequences: dict[str, int] = {}
+        if isinstance(raw_sequences, dict):
+            for k, v in raw_sequences.items():
+                if str(k) in BACKUP_TABLES:
+                    try:
+                        saved_sequences[str(k)] = int(v)  # type: ignore[arg-type]
+                    except (TypeError, ValueError):
+                        pass
+        with db() as conn:
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'"
+            ).fetchone():
+                current = {str(r[0]): int(r[1]) for r in
+                           conn.execute("SELECT name, seq FROM sqlite_sequence")}
+                # 只处理真正用 AUTOINCREMENT 的表（TEXT 主键表不在此列）
+                for t in set(current) | set(saved_sequences):
+                    target = max(saved_sequences.get(t, 0), current.get(t, 0))
+                    cols = {r[1] for r in conn.execute(f'PRAGMA table_info("{t}")')}
+                    if "id" in cols:
+                        mx = conn.execute(f'SELECT COALESCE(MAX(id), 0) FROM "{t}"').fetchone()[0]
+                        target = max(target, int(mx))
+                    if target <= 0:
+                        continue
+                    if t in current:
+                        if target > current[t]:
+                            conn.execute("UPDATE sqlite_sequence SET seq = ? WHERE name = ?",
+                                         (target, t))
+                    else:
+                        conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES (?, ?)",
+                                     (t, target))
     LOG.info("还原完成: %s", counts)
     # C1：向调用方可见的完整性状态（旧格式缺 sha256 时为 unchecked，不再只是静默日志）
-    return {"restored": counts, "integrity": integrity, "dropped_columns": dropped_columns}
+    # R2-4 配套：恢复整表重写了 settings，fsrs_bridge 的保持率缓存必须失效
+    from fsrs_bridge import _invalidate_retention_cache
+
+    _invalidate_retention_cache()
+    return {"restored": counts, "integrity": integrity,
+            "dropped_columns": dropped_columns, "tables_absent": tables_absent}
 
 
 # 时间戳候选列（新旧判定）：按优先级取行内第一个存在的列做字符串比较
@@ -383,5 +437,9 @@ def merge_backup(raw: str) -> dict[str, Any]:
         finally:
             conn.execute("PRAGMA foreign_keys = ON")
     LOG.info("增量合并完成: %s（跳过表 %s）", merged, tables_skipped)
+    # R2-4 配套：合并可能改写 settings，fsrs_bridge 的保持率缓存必须失效
+    from fsrs_bridge import _invalidate_retention_cache
+
+    _invalidate_retention_cache()
     return {"merged": merged, "tables_skipped": tables_skipped,
             "integrity": integrity}
