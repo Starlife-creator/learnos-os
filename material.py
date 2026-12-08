@@ -22,8 +22,8 @@ def batch_chars(context_tokens: int) -> int:
     """按模型上下文推算单批字符数。
 
     输入预算 = 上下文 × 45%（另一半留给输出、系统提示与安全余量）；
-    中文文本约 1.1 字符/token；批大小夹在 [4k, 24k] 字符。
-    例：8k 上下文 → 4k 字符/批；32k → 15k；128k → 24k（顶格）。
+    中文文本约 1.1 字符/token；批大小夹在 [4k, 12k] 字符。
+    例：8k 上下文 → 4k 字符/批；32k → 12k（顶格）；128k → 12k（顶格）。
     """
     budget_tokens = max(2000, int(int(context_tokens) * 0.45))
     return max(4000, min(12000, int(budget_tokens * 1.1)))
