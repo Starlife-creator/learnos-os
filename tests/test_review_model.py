@@ -214,6 +214,23 @@ class TestForgettingSurfaces(ReviewModelTestBase):
         self.assertEqual(curve["avg_stability"], 12.33)
         self.assertTrue(curve["curve"])
 
+    def test_forgetting_curve_survives_item_older_than_61_days(self):
+        """R2-3 回归：距上次复习 ≥61 天的项不得打崩遗忘曲线/分析/仪表盘。
+
+        旧实现分桶边界 7 档、标签 6 项，elapsed≥61 算出 idx=6 抛
+        IndexError；且惰性建桶假设行按 elapsed 升序到达，乱序还会错位。
+        """
+        pid = self._problem("远古题", topic="力学", mastery=2, repetition=3,
+                            state=2, stability=30.0)
+        self._review(pid, due_date=_date(-75), interval=30,
+                     completed=1, result="3", created_at=_ts(-75))
+        curve = reports.forgetting_curve(TODAY, "physics")
+        by_label = {b["label"]: b["count"] for b in curve["buckets"]}
+        self.assertEqual(by_label.get("60天+"), 1)
+        # 同源的两个入口也不能被连带打崩
+        self.assertIn("forgetting", reports.analytics_data("physics"))
+        self.assertIn("due", reports.dashboard("physics"))
+
     def test_mature_share_uses_all_reviewable_items_as_denominator(self):
         """结构性指标的分母是全部可复习项（含从未排过的题目）——正是 INNER JOIN 踩过的坑。"""
         # 只有「到期题」repetition>=3 → 1/5；若分母漏掉无待复习行的题目会变成 1/4=0.25

@@ -5,6 +5,7 @@ handler_reports.py 只做薄适配（取 subject → 写响应）。
 """
 from __future__ import annotations
 
+import bisect
 from datetime import date, timedelta
 from typing import Any
 
@@ -590,9 +591,15 @@ def forgetting_curve(today: date, subject: str = "physics") -> dict[str, Any]:
         FROM review_items
         WHERE subject = ? AND state > 0 AND stability > 0
     """, (subject,))
-    buckets = [0, 4, 8, 15, 30, 61, 100000]
+    # R2-3：旧实现边界 7 档 vs 标签 6 项，且惰性建桶假设行按 elapsed 升序
+    # 到达（视图无 ORDER BY）——elapsed ≥61 天算出 idx=6 直接 IndexError，
+    # 乱序还会让计数错位。改：预建全部 6 桶、bisect 分桶（idx 天然落在
+    # 0..5），与行序无关；返回时仍只给非空桶、保持原输出形状。
     labels = ["0-3天", "4-7天", "8-14天", "15-30天", "31-60天", "60天+"]
-    bucket_data: list[dict[str, Any]] = []
+    bounds = [4, 8, 15, 31, 61]  # elapsed < bounds[i] 落入第 i 桶，其余落末桶
+    all_buckets: list[dict[str, Any]] = [
+        {"label": label, "count": 0, "r_sum": 0.0, "avg_r": 0.0} for label in labels
+    ]
     stability_sum = 0.0
     stability_n = 0
     for card in cards:
@@ -614,14 +621,10 @@ def forgetting_curve(today: date, subject: str = "physics") -> dict[str, Any]:
             last_review=ref,
             current=today,
         )
-        idx = next((i for i, bound in enumerate(buckets) if elapsed < bound), len(buckets) - 1)
-        entry = bucket_data[idx] if idx < len(bucket_data) else None
-        if not entry:
-            # 惰性初始化：buckets 单调递增，顺序遍历时 idx 必递增
-            bucket_data.append({"label": labels[idx], "count": 0, "r_sum": 0.0, "avg_r": 0.0})
-            entry = bucket_data[-1]
+        entry = all_buckets[bisect.bisect_right(bounds, elapsed)]
         entry["count"] += 1
         entry["r_sum"] += r
+    bucket_data = [e for e in all_buckets if e["count"] > 0]
     for entry in bucket_data:
         entry["avg_r"] = round(entry["r_sum"] / entry["count"], 3) if entry["count"] else 0.0
     # 预测曲线：平均稳定度下 R(t) t=0..30（无卡则空）
