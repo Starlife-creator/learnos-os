@@ -181,6 +181,31 @@ class ProblemsMixin:
         auth.audit("import", ip=self._client_ip(), detail=f"n={result['imported']}")  # R5 审计
         self.json_response({"ok": True, "imported": result["imported"], "backup": result["backup"]})
 
+    def _handle_anki_import(self) -> None:
+        """Anki .apkg 导入（审计 P1-3）：原始字节流 → anki_import.import_apkg。
+
+        由 do_POST 在 JSON 解析前分发（走 _write_auth_ok 闸门）。
+        ?subject= 指定目标学科（缺省经 _subject_from_qs 回退）。
+        """
+        import anki_import
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 100 * 1024 * 1024:
+            self.json_response({"error": "文件为空或超过 100MB 上限"}, 400)
+            return
+        data = self.rfile.read(length)
+        try:
+            stats = anki_import.import_apkg(data, self.subject)
+        except ValueError as exc:
+            self.json_response({"error": str(exc)}, 400)
+            return
+        auth.audit("import_anki", ip=self._client_ip(),
+                   detail=f"n={stats['imported']}")  # R5 审计
+        self.json_response({"ok": True, **stats})
+
     def _handle_hint(self, problem_id: int, data: dict[str, Any]) -> None:
         level = max(1, min(4, int(data.get("level", 1))))
         lang = "en" if str(data.get("lang", "zh")).lower().startswith("en") else "zh"

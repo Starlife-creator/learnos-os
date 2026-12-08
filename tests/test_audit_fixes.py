@@ -372,5 +372,141 @@ class TestPdfFirstClass(unittest.TestCase):
         self.assertEqual(pages, ["扫描识别文本"])
 
 
+class TestRetentionSimulation(unittest.TestCase):
+    """P1-2：保持率↔工作量事前模拟（核查既有 optimal_retention 并固化）：
+    保持率越高，每日复习量与预计分钟数单调不减。"""
+
+    def test_minutes_monotonic_in_retention(self):
+        result = fsrs_bridge.optimal_retention([10.0] * 30, 120)
+        points = result["points"]
+        self.assertGreaterEqual(len(points), 4)
+        minutes = [p["minutes"] for p in points]
+        self.assertEqual(minutes, sorted(minutes))
+        self.assertGreater(minutes[-1], minutes[0])
+        self.assertIn(result["recommended"], [p["retention"] for p in points])
+
+
+class TestStdlibOptimizer(unittest.TestCase):
+    """P1-4：纯标准库 FSRS 参数拟合——合成历史下损失下降且可落盘。"""
+
+    def _synthetic_reviews(self):
+        import random
+        from datetime import datetime, timedelta, timezone
+
+        rng = random.Random(20261208)
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        reviews = []
+        for card_id in range(1, 25):
+            day = 0.0
+            for gap in (0.0, 1.0, 3.0, 7.0, 16.0, 35.0):
+                day += gap
+                p_forget = min(0.85, gap / 45.0)
+                if gap == 0.0:
+                    rating = 3
+                elif rng.random() < p_forget:
+                    rating = 1
+                else:
+                    rating = rng.choice((2, 3, 3, 4))
+                reviews.append((card_id, rating,
+                                (base + timedelta(days=day)).isoformat()))
+        return reviews
+
+    def test_fit_reduces_log_loss(self):
+        ok, payload = fsrs_bridge._optimize_parameters_stdlib(
+            self._synthetic_reviews())
+        self.assertTrue(ok, payload)
+        self.assertLess(payload["loss_after"], payload["loss_before"])
+        self.assertEqual(len(payload["parameters"]), 21)
+
+    def test_train_parameters_stdlib_end_to_end(self):
+        import fsrs_bridge as fb
+
+        tmp = tempfile.TemporaryDirectory(prefix="train_", dir=_TEST_TMP_DIR)
+        orig_file, orig_cache = fb._PARAM_FILE, fb._PARAM_CACHE
+        fb._PARAM_FILE = Path(tmp.name) / "fsrs_params.json"
+        fb._PARAM_CACHE = None
+        try:
+            ok, payload = fb.train_parameters(self._synthetic_reviews())
+            self.assertTrue(ok, payload)
+            self.assertEqual(payload["engine"], "stdlib")
+            self.assertTrue(fb._PARAM_FILE.is_file())
+            loaded = fb._load_params()
+            self.assertIsNotNone(loaded)
+        finally:
+            fb._PARAM_FILE, fb._PARAM_CACHE = orig_file, orig_cache
+            tmp.cleanup()
+
+
+def _make_apkg(path: Path) -> None:
+    """构造最小 .apkg：2 张 Basic 笔记（含 HTML）+ 1 张 Cloze 笔记。"""
+    import sqlite3 as _sq
+    import zipfile as _zf
+
+    db_path = path.parent / "collection.anki21"
+    conn = _sq.connect(db_path)
+    models = {
+        "1600": {"name": "Basic", "flds": [{"name": "Front"}, {"name": "Back"}]},
+        "1700": {"name": "Cloze", "flds": [{"name": "Text"}]},
+    }
+    conn.execute("CREATE TABLE col (id INTEGER PRIMARY KEY, crt INTEGER, "
+                 "mod INTEGER, scm INTEGER, ver INTEGER, dty INTEGER, "
+                 "usn INTEGER, ls INTEGER, conf TEXT, models TEXT, "
+                 "decks TEXT, dconf TEXT, tags TEXT)")
+    conn.execute("INSERT INTO col VALUES (1,0,0,0,11,0,0,0,'{}',?, '{}','{}','{}')",
+                 (json.dumps(models),))
+    conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, guid TEXT, "
+                 "mid INTEGER, mod INTEGER, usn INTEGER, tags TEXT, "
+                 "flds TEXT, sfld TEXT, csum INTEGER, flags INTEGER, data TEXT)")
+    sep = "\x1f"
+    conn.executemany("INSERT INTO notes VALUES (?,?,?,?,?,?,?,?,?,?,?)", [
+        (11, "g1", 1600, 0, 0, " geo ", f"法国的首都是哪里？{sep}巴黎<br>（欧洲）", "", 0, 0, ""),
+        (12, "g2", 1600, 0, 0, "", f"光速约等于？{sep}3×10^8 m/s &amp; 真空中", "", 0, 0, ""),
+        (13, "g3", 1700, 0, 0, "", "水的化学式是 {{c1::H2O}}", "", 0, 0, ""),
+    ])
+    conn.commit()
+    conn.close()
+    with _zf.ZipFile(path, "w") as zf:
+        zf.write(db_path, "collection.anki21")
+    db_path.unlink()
+
+
+class TestAnkiImport(unittest.TestCase):
+    """P1-3：.apkg 基础导入——Basic 转卡片、Cloze 跳过、重复不重导。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory(prefix="anki_", dir=_TEST_TMP_DIR)
+        cls._orig_db = config.DB_PATH
+        config.DB_PATH = Path(cls._tmp.name) / "anki_test.db"
+        db.DB_PATH = config.DB_PATH
+        db.init_db()
+        cls.apkg = Path(cls._tmp.name) / "deck.apkg"
+        _make_apkg(cls.apkg)
+
+    @classmethod
+    def tearDownClass(cls):
+        db.close_all_connections()
+        cls._tmp.cleanup()
+        db.DB_PATH = cls._orig_db
+        config.DB_PATH = cls._orig_db
+
+    def test_import_basic_notes(self):
+        import anki_import
+
+        data = self.apkg.read_bytes()
+        stats = anki_import.import_apkg(data, "physics")
+        self.assertEqual(stats["imported"], 2)
+        self.assertEqual(stats["skipped"]["cloze"], 1)
+        with db.db() as conn:
+            cues = {r["cue"]: r["answer"] for r in conn.execute(
+                "SELECT cue, answer FROM cards WHERE source = 'anki'")}
+        self.assertEqual(cues["法国的首都是哪里？"], "巴黎\n（欧洲）")
+        self.assertIn("3×10^8 m/s & 真空中", cues["光速约等于？"])
+        # 再次导入：全部判重复
+        stats2 = anki_import.import_apkg(data, "physics")
+        self.assertEqual(stats2["imported"], 0)
+        self.assertEqual(stats2["duplicates"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

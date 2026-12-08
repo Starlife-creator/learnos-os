@@ -546,6 +546,25 @@ async function importData(input) {
   input.value = '';
 }
 
+async function importAnki(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  try {
+    // .apkg 是二进制（zip）：原始字节流上传，学科走当前上下文
+    const r = await fetch('/api/import/anki' + withSubject(''), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-Requested-With': 'LearnOS' },
+      body: file,
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || t('msg.requestFail'));
+    const skipped = (data.skipped ? (data.skipped.cloze + data.skipped.empty) : 0) + (data.rejected || 0);
+    toast(t('anki.done').replace('{n}', data.imported).replace('{d}', data.duplicates).replace('{s}', skipped));
+    loadDashboard();
+  } catch(e) { toast(t('anki.fail').replace('{m}', e.message), 'error'); }
+  input.value = '';
+}
+
 // ── D3 回收站（后端 /api/trash + /api/trash/<id>/restore，前端入口在此）──
 const TRASH_KINDS = {
   card: 'trash.kind.card',

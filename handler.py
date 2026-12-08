@@ -625,6 +625,11 @@ class Handler(MaterialMixin, LearnMixin, OralMixin, ProblemsMixin, ReviewsMixin,
                 self.subject = self._subject_from_qs()
                 self._handle_material_upload()
                 return
+            # Anki .apkg 同样是二进制流（zip），在 JSON 解析前处理
+            if path == "/api/import/anki":
+                self.subject = self._subject_from_qs()
+                self._handle_anki_import()
+                return
             self.subject = self._subject_from_qs()
             for pattern, method, needs_data in Handler.POST_ROUTES:
                 match = re.fullmatch(pattern, path)

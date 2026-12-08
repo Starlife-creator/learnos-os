@@ -5,8 +5,9 @@
 - 缺失/导入失败 → 回退 SM-2（review.compute_review），功能不中断。
 
 P0 增强（2026-08-12）：
-- 个性化参数训练：用本地复习历史训练 FSRS 21 参数（需 torch/pandas/tqdm，
-  属用户可选安装；缺失时仅提示，调度仍用默认参数）→ data/fsrs_params.json；
+- 个性化参数训练：用本地复习历史训练 FSRS 21 参数（torch/pandas/tqdm
+  可用时走官方 Optimizer；缺失时降级为纯标准库罗盘搜索拟合，
+  见 _optimize_parameters_stdlib）→ data/fsrs_params.json；
 - 目标保持率 desired_retention 可调（settings.fsrs_desired_retention，默认 0.9）；
 - retrievability() 预测当前检索概率（遗忘预测可视化用）。
 
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import sys
 import threading
@@ -387,13 +389,97 @@ def per_subject_retentions() -> dict[str, float]:
     return out
 
 
+def _fsrs_log_loss(params: list[float],
+                    sequences: list[list[tuple[int, datetime]]],
+                    desired_retention: float) -> float:
+    """用给定参数重放全部复习序列，计算二元对数损失（FSRS 训练目标）。
+
+    第 i>0 次复习的预测值 = 复习前一刻的 retrievability；
+    结果 y = 1（rating 非 Again）/ 0（Again）。
+    """
+    scheduler = Scheduler(parameters=list(params),
+                          desired_retention=desired_retention,
+                          enable_fuzzing=False)
+    total, count = 0.0, 0
+    for seq in sequences:
+        card = Card()
+        for idx, (rating, dt) in enumerate(seq):
+            if idx > 0:
+                p = scheduler.get_card_retrievability(card, dt)
+                p = min(max(p, 1e-7), 1.0 - 1e-7)
+                y = 0.0 if rating == int(Rating.Again) else 1.0
+                total += -(y * math.log(p) + (1.0 - y) * math.log(1.0 - p))
+                count += 1
+            card, _ = scheduler.review_card(card, Rating(rating), dt)
+    return total / count if count else float("inf")
+
+
+def _optimize_parameters_stdlib(
+    reviews: list[tuple[int, int, str]],
+) -> tuple[bool, dict[str, object]]:
+    """纯标准库 FSRS 参数拟合（审计 P1-4：torch 优化器的零依赖降级实现）。
+
+    罗盘搜索（coordinate pattern search）：逐参数 ±步长试探、保留使
+    重放对数损失下降的移动，无改进则步长减半。参数全程裁剪在官方
+    上下限内。返回 (True, {"parameters": [...], "loss_before":…,
+    "loss_after":…, "events":…}) 或 (False, {"reason":…})。
+    """
+    from fsrs.scheduler import LOWER_BOUNDS_PARAMETERS, UPPER_BOUNDS_PARAMETERS  # type: ignore
+
+    by_card: dict[int, list[tuple[int, datetime]]] = {}
+    for card_id, rating, ts in reviews:
+        try:
+            dt = datetime.fromisoformat(str(ts))
+        except ValueError:
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        by_card.setdefault(int(card_id), []).append((int(rating), dt))
+    sequences = [sorted(v) for v in by_card.values() if len(v) >= 2]
+    n_events = sum(len(s) - 1 for s in sequences)
+    if n_events < FSRS_TRAIN_MIN_SAMPLES:
+        return False, {"reason": "有效复习事件不足（需 ≥%d，当前 %d）"
+                       % (FSRS_TRAIN_MIN_SAMPLES, n_events),
+                       "sample_count": len(reviews)}
+    retention = _desired_retention()
+    params = [float(p) for p in DEFAULT_PARAMETERS]
+    lower = [float(x) for x in LOWER_BOUNDS_PARAMETERS]
+    upper = [float(x) for x in UPPER_BOUNDS_PARAMETERS]
+    best = _fsrs_log_loss(params, sequences, retention)
+    loss_before = best
+    deltas = [(u - l) * 0.1 for l, u in zip(lower, upper)]
+    min_deltas = [(u - l) * 0.0005 for l, u in zip(lower, upper)]
+    sweeps = 0
+    while sweeps < 12 and any(d > m for d, m in zip(deltas, min_deltas)):
+        improved = False
+        for i in range(len(params)):
+            for sign in (1.0, -1.0):
+                trial = list(params)
+                trial[i] = min(max(params[i] + sign * deltas[i], lower[i]), upper[i])
+                if trial[i] == params[i]:
+                    continue
+                loss = _fsrs_log_loss(trial, sequences, retention)
+                if loss < best - 1e-9:
+                    params, best = trial, loss
+                    improved = True
+                    break
+        if not improved:
+            deltas = [d / 2.0 for d in deltas]
+        sweeps += 1
+    LOG.info("FSRS 标准库拟合完成: 事件=%d 对数损失 %.4f → %.4f（%d 轮）",
+             n_events, loss_before, best, sweeps)
+    return True, {"parameters": params, "loss_before": round(loss_before, 4),
+                  "loss_after": round(best, 4), "events": n_events}
+
+
 def train_parameters(
     reviews: list[tuple[int, int, str]],
 ) -> tuple[bool, dict[str, object]]:
     """P0：用本地复习历史训练个性化参数。
 
     reviews: [(card_id, rating(1-4), iso_datetime)]，按卡分组即为训练序列。
-    依赖 torch/pandas/tqdm 缺失 → (False, reason)；成功写 data/fsrs_params.json。
+    torch/pandas/tqdm 可用时走官方 Optimizer；缺失时降级为纯标准库
+    拟合（_optimize_parameters_stdlib）。成功写 data/fsrs_params.json。
     """
     if not _FSRS_AVAILABLE:
         return False, {"reason": "FSRS 未启用（vendor 缺失）"}
@@ -402,36 +488,44 @@ def train_parameters(
         return False, {"reason": "复习记录不足（需 ≥%d 条，当前 %d 条）" % (FSRS_TRAIN_MIN_SAMPLES, len(reviews)),
                        "sample_count": len(reviews),
                        "confidence": confidence_for(len(reviews))}
+    torch_ok = True
     try:
         from fsrs.optimizer import Optimizer  # type: ignore
         from fsrs.review_log import ReviewLog  # type: ignore
         import torch  # noqa: F401
         import pandas  # noqa: F401
         import tqdm  # noqa: F401
-    except ImportError as exc:
-        return False, {
-            "reason": "训练依赖缺失：torch / pandas / tqdm（用户可选安装；未装则继续用默认参数）",
-            "detail": str(exc).splitlines()[0][:120],
-        }
-    logs = []
-    for card_id, rating, ts in reviews:
+    except ImportError:
+        torch_ok = False
+    engine = "torch"
+    sample_count = len(reviews)
+    if torch_ok:
+        logs = []
+        for card_id, rating, ts in reviews:
+            try:
+                dt = datetime.fromisoformat(str(ts))
+            except ValueError:
+                continue
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            logs.append(ReviewLog(card_id=card_id, rating=Rating(int(rating)),
+                                  review_datetime=dt, review_duration=0))
+        if len(logs) < FSRS_TRAIN_MIN_SAMPLES:
+            return False, {"reason": "复习记录不足（需 ≥%d 条，当前 %d 条）" % (FSRS_TRAIN_MIN_SAMPLES, len(logs)),
+                           "sample_count": len(logs),
+                           "confidence": confidence_for(len(logs))}
+        sample_count = len(logs)
         try:
-            dt = datetime.fromisoformat(str(ts))
-        except ValueError:
-            continue
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        logs.append(ReviewLog(card_id=card_id, rating=Rating(int(rating)),
-                              review_datetime=dt, review_duration=0))
-    if len(logs) < FSRS_TRAIN_MIN_SAMPLES:
-        return False, {"reason": "复习记录不足（需 ≥%d 条，当前 %d 条）" % (FSRS_TRAIN_MIN_SAMPLES, len(logs)),
-                       "sample_count": len(logs),
-                       "confidence": confidence_for(len(logs))}
-    try:
-        optimizer = Optimizer(logs)
-        params = optimizer.compute_optimal_parameters(verbose=False)
-    except Exception as exc:  # torch 路径各种数值异常
-        return False, {"reason": "训练失败：%s" % str(exc).splitlines()[0][:120]}
+            optimizer = Optimizer(logs)
+            params = optimizer.compute_optimal_parameters(verbose=False)
+        except Exception as exc:  # torch 路径各种数值异常
+            return False, {"reason": "训练失败：%s" % str(exc).splitlines()[0][:120]}
+    else:
+        engine = "stdlib"
+        ok, payload = _optimize_parameters_stdlib(reviews)
+        if not ok:
+            return False, payload
+        params = payload["parameters"]  # type: ignore[assignment]
     from fsrs.scheduler import LOWER_BOUNDS_PARAMETERS, UPPER_BOUNDS_PARAMETERS  # type: ignore
     if not all(lb <= p <= ub for p, lb, ub in zip(params, LOWER_BOUNDS_PARAMETERS, UPPER_BOUNDS_PARAMETERS)):
         return False, {"reason": "训练参数越界，已丢弃（保留默认参数）"}
@@ -449,8 +543,9 @@ def train_parameters(
     except OSError as exc:
         return False, {"reason": "参数写入失败：%s" % exc}
     _invalidate()
-    return True, {"sample_count": len(logs), "trained_at": now(),
-                  "confidence": confidence_for(len(logs)),
+    return True, {"sample_count": sample_count, "trained_at": now(),
+                  "confidence": confidence_for(sample_count),
+                  "engine": engine,
                   "params_hash": params_hash([round(float(p), 6) for p in params])}  # §16.2 高置信度标记
 
 

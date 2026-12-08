@@ -203,6 +203,8 @@
         <button class="btn btn-secondary btn-sm" onclick="exportIcs()" data-i18n="btn.exportIcs">导出复习日程 .ics</button>
         <button class="btn btn-secondary btn-sm" onclick="document.getElementById('importFile').click()" data-i18n="btn.importData">导入数据</button>
         <input type="file" id="importFile" accept="application/json" class="hidden" onchange="importData(this)">
+        <button class="btn btn-secondary btn-sm" onclick="document.getElementById('ankiFile').click()" data-i18n="btn.importAnki">导入 Anki (.apkg)</button>
+        <input type="file" id="ankiFile" accept=".apkg" class="hidden" onchange="importAnki(this)">
       </div>
       <p class="hint-text mt-12" data-i18n="card.backupHint">一键备份包含全部表（错题/复习/口语/知识图谱/考试）。还原前现库会自动保存为 .bak 文件；导入采用参数化写入，不会造成注入或数据损坏。</p>
     </div>
