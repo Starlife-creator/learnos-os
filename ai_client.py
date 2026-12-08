@@ -407,7 +407,10 @@ def _model_preset_body(model: str, base: str) -> dict[str, Any]:
         try:
             if preset["match"](model, base):
                 return dict(preset["body"])
-        except Exception:
+        except Exception as exc:
+            # 探测式匹配：单个预设的 match 抛错只跳过该预设（R2 治理：
+            # 宽泛捕获允许，但必须留痕，不再静默）
+            LOG.debug("模型预设匹配异常，跳过该预设: %s", exc)
             continue
     return {}
 
@@ -744,7 +747,9 @@ def call_ai(
             _dropped_preset = True
             LOG.warning("AI 请求 400：去掉可选参数（thinking 预设/缓存断点/response_format）后重试。")
             return m2, p2
-        except Exception:
+        except Exception as exc:
+            # 降级重试本身也失败：返回空让上层走统一失败路径（留痕）
+            LOG.debug("去掉可选参数重试仍失败: %s", exc)
             return "", None
 
     last_error: Exception | None = None
@@ -909,8 +914,9 @@ def call_ai_stream(
                     try:
                         if isinstance(piece, dict) and piece.get("usage"):
                             usage_seen.update(piece["usage"])
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        # usage 汇总块形状异常只影响计量，不影响正文流（留痕）
+                        LOG.debug("流式 usage 汇总解析异常: %s", exc)
                     delta = ""
                 if delta:
                     saw_content = True

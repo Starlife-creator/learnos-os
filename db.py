@@ -280,7 +280,7 @@ def _v31_normalize_concept_ids(conn: sqlite3.Connection) -> int:
 
 
 # 当前最新 schema 版本（新增迁移时同步 +1；init_db 快速路径据此判断）
-_LATEST_SCHEMA_VERSION = 38
+_LATEST_SCHEMA_VERSION = 39
 
 
 def _schema_is_current(conn: sqlite3.Connection) -> bool:
@@ -291,18 +291,11 @@ def _schema_is_current(conn: sqlite3.Connection) -> bool:
     return bool(row) and row[0] is not None and int(row[0]) >= _LATEST_SCHEMA_VERSION
 
 
-def _migrate(conn: sqlite3.Connection) -> None:
-    """版本化数据库迁移：每次 schema 变更新增一个版本条目。"""
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS schema_version (
-            version INTEGER PRIMARY KEY,
-            applied_at TEXT NOT NULL
-        )
-    """)
-    row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
-    current = row[0] if row and row[0] is not None else 0
+# ── 迁移分段（R2 深化②：原 _migrate 单函数近 770 行，按版本段拆分；
+# 每段内的版本块逐字保留，执行顺序由 _MIGRATION_STEPS 保证）──
 
-    # v1: v0.1 → v0.2 — 添加 ease_factor 和 repetition 列
+
+def _migrate_v1_10(conn: sqlite3.Connection, current: int) -> None:
     if current < 1:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(problems)").fetchall()}
         if "ease_factor" not in cols:
@@ -434,6 +427,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         LOG.info("数据库已迁移到 v10 (A2 知识图谱 concepts/concept_links/concept_progress/concept_ids)")
 
     # v11: A5 Feynman 口述反转 — oral_sessions 加模式/关联题目/自评表
+
+
+def _migrate_v11_20(conn: sqlite3.Connection, current: int) -> None:
     if current < 11:
         ocols = {r[1] for r in conn.execute("PRAGMA table_info(oral_sessions)").fetchall()}
         if "mode" not in ocols:
@@ -637,6 +633,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         LOG.info("数据库已迁移到 v20 (ai_telemetry.cached_tokens)")
 
     # v21: 学习小组本地优先打卡（§34.2/§42.3）— 问责/连续天数，不暴露任何题目或答案。
+
+
+def _migrate_v21_30(conn: sqlite3.Connection, current: int) -> None:
     if current < 21:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS study_checkins (
@@ -839,6 +838,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
     #   ",1,7,"   ← 正确格式
     # 读取端靠 split+isdigit 侥幸不崩，但任何精确等值匹配都不可靠。
     # 写入端已统一为 graph.concept_csv()，此处只做一次性数据清洗。
+
+
+def _migrate_v31_39(conn: sqlite3.Connection, current: int) -> None:
     if current < 31:
         _v31_normalize_concept_ids(conn)
         # 索引取舍全部经实测（computer 学科，concept_links 10774 行 / hints）：
@@ -1056,6 +1058,47 @@ def _migrate(conn: sqlite3.Connection) -> None:
             LOG.warning("FTS5 不可用，RAG 检索将仅使用 BM25（可选降级）")
         conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (38, ?)", (now(),))
         LOG.info("数据库已迁移到 v38 (RAG FTS 改 trigram 分词，中文子串可检索)")
+    if current < 39:
+        # 手工构造的旧库回放可能没有 cards 表（v25 块不会重跑），缺表跳过
+        has_cards = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cards'").fetchone()
+        cols = ({r[1] for r in conn.execute("PRAGMA table_info(cards)").fetchall()}
+                if has_cards else set())
+        if has_cards and "image_path" not in cols:
+            conn.execute("ALTER TABLE cards ADD COLUMN image_path TEXT NOT NULL DEFAULT ''")
+        if has_cards and "occlusions" not in cols:
+            conn.execute("ALTER TABLE cards ADD COLUMN occlusions TEXT NOT NULL DEFAULT '[]'")
+        conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (39, ?)", (now(),))
+        LOG.info("数据库已迁移到 v39 (卡片图片挖空：image_path/occlusions 列)")
+
+
+_MIGRATION_STEPS = (
+    _migrate_v1_10,
+    _migrate_v11_20,
+    _migrate_v21_30,
+    _migrate_v31_39,
+)
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """版本化数据库迁移：每次 schema 变更新增一个版本条目。
+
+    R2 深化②：版本块已按段拆到 _migrate_v1_10 / _v11_20 /
+    _v21_30 / _v31_39，本函数只负责读当前版本并按序调用各段；
+    等价性由 tests.test_schema_snapshot 钉住。
+    """
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS schema_version (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        )
+    """)
+    row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+    current = row[0] if row and row[0] is not None else 0
+
+    # v1: v0.1 → v0.2 — 添加 ease_factor 和 repetition 列
+    for _step in _MIGRATION_STEPS:
+        _step(conn, current)
 
 
 # 内置三科的中文显示名（title）；user 自定义过的中文 title 不会被覆盖。

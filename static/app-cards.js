@@ -262,10 +262,42 @@ function renderCardFlash() {
     `${r.concept_name ? '🧠 ' + escapeHtml(r.concept_name) + ' · ' : ''}${escapeHtml(t('cards.reps'))} ${Number(r.repetition)||0} ${famTag}`;
   document.getElementById('cardFlashCue').textContent = r.cue || t('cards.noContent');
   document.getElementById('cardFlashAnswer').textContent = r.answer || t('cards.noContent');
+  renderCardOcclusion(r);
   // D2：已有评分记录才可撤销（_cardIdx>0 说明本会话刚评过）
   document.getElementById('cardFlashUndoBtn').classList.toggle('hidden', _cardIdx === 0);
   cardFlashFlip(true);
 }
+
+// 图片挖空（R2 深化④ phase 1）：有图卡在正面渲染图片 + 百分比遮罩，
+// 点击单个遮罩切换显形（委托监听，不用内联事件属性）。区域数据来自
+// 卡片 occlusions 字段（后端 validate_occlusions 已校验）。
+function renderCardOcclusion(r) {
+  const host = document.getElementById('cardFlashOcclusion');
+  if (!host) return;
+  host.innerHTML = '';
+  if (!r.image_path) return;
+  const wrap = document.createElement('div');
+  wrap.className = 'occ-wrap';
+  const img = document.createElement('img');
+  img.src = '/' + r.image_path;
+  img.alt = '';
+  wrap.appendChild(img);
+  (Array.isArray(r.occlusions) ? r.occlusions : []).forEach((o) => {
+    const m = document.createElement('div');
+    m.className = 'occ-mask';
+    m.style.left = o.x + '%';
+    m.style.top = o.y + '%';
+    m.style.width = o.w + '%';
+    m.style.height = o.h + '%';
+    wrap.appendChild(m);
+  });
+  host.appendChild(wrap);
+}
+
+document.addEventListener('click', (e) => {
+  const m = e.target && e.target.closest ? e.target.closest('.occ-mask') : null;
+  if (m) { e.stopPropagation(); m.classList.toggle('occ-revealed'); }
+});
 
 // B6 P2-1：熟悉度档位 → CSS 颜色（hazy 红/shaky 琥珀/familiar 蓝/solid 绿）
 function _famTagClass(fam) {

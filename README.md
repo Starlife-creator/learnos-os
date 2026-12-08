@@ -150,7 +150,7 @@ learnos-os/
   exam.py          # 试卷模式
   auth.py / ratelimit.py / validate.py / errors.py / resp.py  # 鉴权、限流、校验、错误与响应
   gamification.py / social.py / profile.py / ocr.py / keystore.py / backup.py / anki_import.py / trash.py / telemetry.py
-  interop.py / agent_rules.py
+  interop.py / agent_rules.py / jsonutil.py  # JSON 容错解析唯一实现
   vendor/fsrs/     # 内置 FSRS-6 纯 Python 实现
   data/            # 种子数据：3 个精修学科（概念 + 题目）+ 约 17 个实验学科（仅概念，见「内容与维护口径」）
   docs/decisions/  # 架构决策记录（ADR）

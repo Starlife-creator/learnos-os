@@ -444,3 +444,12 @@ a { color: var(--accent); text-decoration: none; }
   background: var(--bg); color: var(--text); font-size: 13px;
 }
 .input-sm:focus { outline: none; border-color: var(--accent); }
+
+/* 图片挖空卡（R2 深化④ phase 1）：图片容器 + 百分比遮罩，点击切换显形 */
+.occ-wrap { position: relative; display: inline-block; max-width: 100%; margin-top: 8px; }
+.occ-wrap img { max-width: 100%; display: block; border-radius: 8px; }
+.occ-mask {
+  position: absolute; background: #2b2f36; border: 1px dashed #8a93a3;
+  border-radius: 4px; cursor: pointer; transition: opacity .15s ease;
+}
+.occ-mask.occ-revealed { opacity: 0; pointer-events: none; }

@@ -109,9 +109,21 @@ class TestBackup(unittest.TestCase):
         with self.assertRaises(ValueError):
             backup.restore_backup(json.dumps({"version": 99}))
 
+    def _baks(self):
+        return set(Path(self.temp_dir.name).glob("*.bak"))
+
+    def _cleanup_new_baks(self, before):
+        # 本类多个用例共用同一临时库目录；恢复会留下 .bak，计数型断言
+        # （roundtrip 恰好 1 份）靠同秒同名覆盖才成立——新增用例恢复后
+        # 必须清掉自己产生的 .bak，避免把时序脆弱性放大成假失败。
+        for b in self._baks() - before:
+            b.unlink(missing_ok=True)
+
     def test_restore_preserves_autoincrement_sequence(self):
         """R2-14：删行后导出→恢复，新插入不得复用已删行的 id。"""
         from db import now
+
+        _baks_before = self._baks()
 
         with db.db() as conn:
             cur = conn.execute(
@@ -130,14 +142,17 @@ class TestBackup(unittest.TestCase):
         self.assertGreater(second_id, first_id, "恢复后新行复用了已删行 id")
         with db.db() as conn:  # 清理本用例留下的行，避免污染同类后续用例
             conn.execute("DELETE FROM problems WHERE id = ?", (second_id,))
+        self._cleanup_new_baks(_baks_before)
 
     def test_restore_reports_absent_tables(self):
         """R2-14：备份缺整表时结果须明示 tables_absent，不再与空表混淆。"""
+        _baks_before = self._baks()
         payload = backup.export_backup()
         payload["tables"].pop("settings", None)
         payload.pop("sha256", None)  # 改动 tables 后校验和失效，走旧格式路径
         result = backup.restore_backup(json.dumps(payload))
         self.assertIn("settings", result["tables_absent"])
+        self._cleanup_new_baks(_baks_before)
 
     def test_merge_rejects_bad_payloads(self):
         """R2-13：merge 与 restore 共用的 _parse_payload 拒绝分支。"""

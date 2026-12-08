@@ -32,3 +32,14 @@
   subtests**（差的 5 个即新增测试）。数字对不上就说明补丁或基线已变，重新论证再落地。
 - 测试入口：`python run_tests.py`（唯一权威，别直接 unittest discover）；lint 为
   `ruff check`（dev-only、非阻塞）。
+
+## 异常处理规范（R2 治理，2026-12 起增量执行）
+- 分级：① 可预见的失败用窄异常（OSError / ValueError / KeyError /
+  json.JSONDecodeError 等）精确捕获；② 边界降级（可选依赖、外部
+  服务、探测式调用）允许宽泛捕获 `except Exception`，但必须 LOG
+  留痕（按严重度 warning/debug）且有明确降级结果；③ 禁止无日志的
+  静默吞异常（`except Exception: pass/continue` 不带日志即违规）。
+- 增量门禁：新增/修改代码不得新增违规点，自查命令
+  `ruff check --extend-select BLE001 <改动文件>`；存量约 110 处按
+  模块分批治理（backup 已全窄化；ai_client 静默点已清），lint 仍
+  为 dev-only 非阻塞。

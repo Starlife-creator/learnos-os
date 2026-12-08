@@ -52,6 +52,8 @@ class CardsMixin:
                 kind=str(data.get("kind", "qa") or "qa"),
                 source=str(data.get("source", "manual") or "manual"),
                 status="active",
+                image_path=str(data.get("image_path", "") or ""),
+                occlusions=data.get("occlusions"),
             )
         except ValueError as exc:
             self.json_response({"error": str(exc)}, 400)

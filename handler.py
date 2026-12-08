@@ -210,6 +210,14 @@ class Handler(MaterialMixin, LearnMixin, OralMixin, ProblemsMixin, ReviewsMixin,
             "style-src 'self' 'unsafe-inline'; script-src 'self'; "
             "script-src-attr 'unsafe-inline'; connect-src 'self'",
         )
+        # R2 深化（CSP 收紧第一步）：目标态 script-src-attr 'none' 先以
+        # Report-Only 并行下发——只在浏览器控制台报告、不拦截，先攒真实
+        # 违规面。内联事件属性的分批迁移清单见 docs/csp-migration.md；
+        # 全部迁移完成后把 'none' 并入上方正式头并撤下本头。
+        self.send_header(
+            "Content-Security-Policy-Report-Only",
+            "script-src-attr 'none'",
+        )
         # C3：禁 MIME 嗅探（media 对未知扩展回退 octet-stream，纵深防御）
         self.send_header("X-Content-Type-Options", "nosniff")
         # P5：静态资源缓存策略。API 响应已自带 Cache-Control（no-store 等），此处跳过避免重复；

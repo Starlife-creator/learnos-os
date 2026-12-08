@@ -21,6 +21,7 @@ from typing import Any
 
 from config import LOG, local_today
 from db import DB_LOCK, db, now, row, rows
+from jsonutil import parse_json_loose
 from scheduler import schedule_review
 import fsrs_bridge
 import graph
@@ -107,6 +108,7 @@ def list_cards(subject: str, status: str = "") -> list[dict[str, Any]]:
             "WHERE c.subject = ? ORDER BY c.id DESC", (subject,))
     for it in items:
         it.pop("concept_id", None)
+        it["occlusions"] = parse_json_loose(it.get("occlusions"), [])
     return items
 
 
@@ -124,6 +126,7 @@ def due_cards(subject: str) -> list[dict[str, Any]]:
         (subject, _due_today()))
     for it in items:
         it.pop("concept_id", None)
+        it["occlusions"] = parse_json_loose(it.get("occlusions"), [])
         # 逾期顺延展示：与题目复习一致，逾期久排在前面
         try:
             overdue = (local_today() - date.fromisoformat(it["due_date"])).days
@@ -234,6 +237,38 @@ def _dup_index_drop(subject: str) -> None:
     _DUP_INDEX.pop(subject, None)
 
 
+def validate_occlusions(raw: Any) -> list[dict[str, float]]:
+    """校验图片挖空区域（R2 深化④ phase 1）。
+
+    区域以百分比坐标给出：[{x, y, w, h}]，x/y 为左上角、w/h 为宽高，
+    均须在 0–100 内且 x+w / y+h 不越出画面；最多 20 个。合法返回
+    归一化（两位小数）的列表；非法抛 ValueError（调用方转 400）。
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        raw = parse_json_loose(raw, None)
+    if not isinstance(raw, list):
+        raise ValueError("occlusions 必须为区域数组")
+    if len(raw) > 20:
+        raise ValueError("挖空区域最多 20 个")
+    out: list[dict[str, float]] = []
+    for r in raw:
+        if not isinstance(r, dict):
+            raise ValueError("挖空区域必须为对象 {x, y, w, h}")
+        try:
+            x, y = float(r["x"]), float(r["y"])
+            w, h = float(r["w"]), float(r["h"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("挖空区域 x/y/w/h 必须为数字") from None
+        if not (0 <= x <= 100 and 0 <= y <= 100 and 0 < w <= 100 and 0 < h <= 100
+                and x + w <= 100.01 and y + h <= 100.01):
+            raise ValueError("挖空区域坐标越出画面（百分比 0–100）")
+        out.append({"x": round(x, 2), "y": round(y, 2),
+                    "w": round(w, 2), "h": round(h, 2)})
+    return out
+
+
 def find_duplicate_card(subject: str, cue: str, exclude_id: int | None = None) -> dict[str, Any] | None:
     """C2 先查后写：同学科下 cue 归一化相同的已有卡（含 draft，防草稿重复确认）。
 
@@ -261,7 +296,8 @@ def leaks_answer(cue: str, answer: str) -> bool:
 
 
 def create_card(card_id: int | None, subject: str, concept_id: int, cue: str, answer: str,
-                kind: str = "qa", source: str = "manual", status: str = "active") -> int:
+                kind: str = "qa", source: str = "manual", status: str = "active",
+                image_path: str = "", occlusions: Any = None) -> int:
     """新建（或覆盖同 id 的草稿）为一张启用状态卡片。返回 card id。
 
     C2 语义契约：①先查后写——同学科下 cue 归一化重复（大小写/空白差异视为相同）
@@ -278,6 +314,11 @@ def create_card(card_id: int | None, subject: str, concept_id: int, cue: str, an
         raise ValueError(f"已存在相同正面的卡片 #{dup['id']}（{dup['status']}），请编辑原卡而非重复新建")
     kind = kind if kind in ("qa", "cloze", "note") else "qa"
     s = status if status in ("active", "draft", "disabled") else "active"
+    # R2 深化④：图片挖空字段——路径只存 media/ 相对路径，区域先校验再落库
+    img = str(image_path or "").strip().replace("\\", "/")
+    if img and not img.startswith("media/"):
+        raise ValueError("image_path 必须为 media/ 相对路径")
+    occ_json = json.dumps(validate_occlusions(occlusions), ensure_ascii=False)
     old_subject = None
     if card_id:
         prev = row("SELECT subject FROM cards WHERE id = ?", (card_id,))
@@ -286,14 +327,16 @@ def create_card(card_id: int | None, subject: str, concept_id: int, cue: str, an
         if card_id:
             conn.execute(
                 "UPDATE cards SET subject = ?, concept_id = ?, kind = ?, cue = ?, answer = ?, "
-                "status = ?, source = ?, due_date = ? WHERE id = ?",
-                (subject, int(concept_id or 0), kind, cue, answer, s, source, _due_today(), card_id))
+                "status = ?, source = ?, due_date = ?, image_path = ?, occlusions = ? WHERE id = ?",
+                (subject, int(concept_id or 0), kind, cue, answer, s, source, _due_today(),
+                 img, occ_json, card_id))
             result = int(card_id)
         else:
             cur = conn.execute(
-                "INSERT INTO cards(subject, concept_id, kind, cue, answer, status, source, created_at, due_date) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (subject, int(concept_id or 0), kind, cue, answer, s, source, now(), _due_today()))
+                "INSERT INTO cards(subject, concept_id, kind, cue, answer, status, source, created_at, due_date, "
+                "image_path, occlusions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (subject, int(concept_id or 0), kind, cue, answer, s, source, now(), _due_today(),
+                 img, occ_json))
             result = int(cur.lastrowid)
     # R2-10：维护查重索引——新建增量加入；覆盖更新 cue/学科都可能变，
     # 旧新两边索引一并作废（更新非批量路径，重建成本可接受）。
