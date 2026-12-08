@@ -618,6 +618,29 @@ def _plain_text_of(fp: Path, fmt: str) -> str | None:
         return None
 
 
+# R2-17：教材纯文本缓存。search_materials 此前每次查询把全部教材
+# 整文件读盘 + lower（200 文件未命中约 106 ms）。以 (路径, mtime, 大小)
+# 为键缓存提取结果，文件变更自动失效；条数设粗上限防长驻进程膨胀。
+_TEXT_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _plain_text_cached(fp: Path, fmt: str) -> str | None:
+    try:
+        st = fp.stat()
+        key = (str(fp), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return _plain_text_of(fp, fmt)
+    hit = _TEXT_CACHE.get(key)
+    if hit is not None:
+        return hit
+    text = _plain_text_of(fp, fmt)
+    if text is not None:
+        if len(_TEXT_CACHE) >= 64:
+            _TEXT_CACHE.clear()
+        _TEXT_CACHE[key] = text
+    return text
+
+
 def search_materials(subject: str, q: str, k: int = 8) -> list[dict[str, Any]]:
     q = str(q or "").strip()
     if len(q) < 2:
@@ -627,7 +650,7 @@ def search_materials(subject: str, q: str, k: int = 8) -> list[dict[str, Any]]:
         if len(hits) >= k:
             break
         fp = _resolve_material_file(mat["path"])
-        text = _plain_text_of(fp, mat["fmt"])
+        text = _plain_text_cached(fp, mat["fmt"])
         if not text:
             continue
         low_q, low_text = q.lower(), text.lower()

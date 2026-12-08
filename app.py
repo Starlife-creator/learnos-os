@@ -8,7 +8,6 @@ from __future__ import annotations
 import os
 import sys
 import threading
-import webbrowser
 from http.server import ThreadingHTTPServer
 
 import auth
@@ -83,7 +82,23 @@ def main() -> None:
     # 绝不静默回退到无认证——「暴露但无 token」曾是可被任意网络客户端写库的头号漏洞。
     if not _check_exposed_token():
         sys.exit(1)
-    init_db()
+    try:
+        init_db()
+    except Exception as exc:
+        # R2-16：数据库损坏时不再裸抛 traceback——明示文件位置与可用的
+        # 恢复路径（自动备份在 init_db 之后才跑，救不了已损坏的库，
+        # 只能指引用户用既有备份文件手动恢复）。
+        from config import APP_DIR as _app_dir
+        from db import DB_PATH as _db_path
+
+        _bdir = _app_dir / "backups"
+        _autos = sorted(_bdir.glob("auto_*.db")) if _bdir.is_dir() else []
+        _hint = (f"最近自动备份 {_autos[-1].name} 位于 backups/ 目录，"
+                 "可将其改名覆盖数据库文件后重启"
+                 if _autos else "backups/ 下暂无自动备份，可用此前导出的备份文件恢复")
+        LOG.error("数据库初始化失败（数据库可能损坏）: %s。数据库文件: %s。恢复指引: %s",
+                  exc, _db_path, _hint)
+        sys.exit(1)
     # C7：每日首次启动自动备份（幂等，失败不阻塞启动）
     try:
         from backup import auto_backup_if_due
@@ -98,7 +113,13 @@ def main() -> None:
     LOG.info("数据保存在 SQLite 数据库中。")
 
     if not os.environ.get("LEARNOS_NO_BROWSER"):
-        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+        # R2-17：webbrowser 顶层导入约 66 ms 且全程仅用此处一次，改懒加载
+        def _open_browser() -> None:
+            import webbrowser
+
+            webbrowser.open(url)
+
+        threading.Timer(0.8, _open_browser).start()
 
     try:
         server.serve_forever()

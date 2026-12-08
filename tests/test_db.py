@@ -39,6 +39,57 @@ class TestDatabase(unittest.TestCase):
         self.assertIn("oral_sessions", names)
         self.assertIn("settings", names)
 
+    def test_db_write_lock_serializes_read_modify_write(self):
+        """R2-15：db(write=True) 必须让跨线程读-改-写不丢更新。"""
+        import threading
+
+        with db.db(write=True) as conn:
+            conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('r2_15_counter', '0')")
+
+        def bump():
+            for _ in range(50):
+                with db.db(write=True) as conn:
+                    cur = conn.execute(
+                        "SELECT value FROM settings WHERE key = 'r2_15_counter'").fetchone()[0]
+                    conn.execute("UPDATE settings SET value = ? WHERE key = 'r2_15_counter'",
+                                 (str(int(cur) + 1),))
+
+        threads = [threading.Thread(target=bump) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+            self.assertFalse(t.is_alive(), "db(write=True) 不应死锁")
+        with db.db() as conn:
+            final = conn.execute(
+                "SELECT value FROM settings WHERE key = 'r2_15_counter'").fetchone()[0]
+        self.assertEqual(int(final), 200)
+
+    def test_db_write_nesting_no_deadlock(self):
+        """R2-15：write 帧嵌套、以及与 with DB_LOCK 混用都不得死锁/早释。"""
+        with db.DB_LOCK, db.db(write=True) as conn:
+            conn.execute("SELECT 1")
+            with db.db(write=True) as conn2:
+                conn2.execute("SELECT 1")
+            with db.db() as conn3:
+                conn3.execute("SELECT 1")
+        # 退出后锁应完全释放：另一线程能立刻拿到（RLock 须同线程释放，
+        # 故获取与释放都在子线程内完成）
+        import threading
+
+        got = []
+
+        def _probe():
+            if db.DB_LOCK.acquire(timeout=5):
+                got.append(True)
+                db.DB_LOCK.release()
+
+        t = threading.Thread(target=_probe)
+        t.start()
+        t.join(timeout=10)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(got, [True])
+
     def test_default_settings_inserted(self):
         s = db.settings_dict(include_secret=True)
         for key in ("api_base", "api_key", "model", "temperature"):

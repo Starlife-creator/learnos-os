@@ -213,32 +213,29 @@ def _parse_indices(raw: Any, n: int) -> list[int]:
     raise ValueError("answer 格式非法")
 
 
-def _normalize_question(raw: Any, idx: int, used_ids: set[str], subject: str,
-                        prefix: str = "", parent_stem: str = "") -> dict[str, Any]:
-    """归一化单题（含 composite 递归子题）。prefix 用于复合题内部 id 命名空间。"""
-    if not isinstance(raw, dict):
-        raise ValueError("必须为对象")
+def _infer_qtype(raw: dict[str, Any]) -> str:
+    """C3 题型判定：显式 type 优先；缺失时按结构推断（见 _normalize_question）。"""
     qtype = str(raw.get("type") or "").strip().lower()
-    if not qtype:
-        # C3 题型自动判定（导入题缺 type 时按结构推断，映射到现有 5 类枚举）：
-        # 有 choices → single；题干含下划线占位 → fill；其余（含判断/对错题）→ subjective
-        stem_hint = str(raw.get("stem") or raw.get("question") or "")
-        if isinstance(raw.get("choices"), list) and "parts" not in raw:
-            qtype = "single"
-        elif re.search(r"_{2,}|＿", stem_hint) and isinstance(raw.get("answer"), (str, list)):
-            qtype = "fill"
-        else:
-            qtype = "subjective"
-    if qtype not in QUESTION_TYPES:
-        raise ValueError(f"未知题型 type={qtype}")
+    if qtype:
+        return qtype
+    stem_hint = str(raw.get("stem") or raw.get("question") or "")
+    if isinstance(raw.get("choices"), list) and "parts" not in raw:
+        return "single"
+    if re.search(r"_{2,}|＿", stem_hint) and isinstance(raw.get("answer"), (str, list)):
+        return "fill"
+    return "subjective"
 
+
+def _normalize_stem(raw: dict[str, Any], qtype: str, parent_stem: str) -> str:
     # composite 的题干为引导语，长度不限（可为空）；
     # 其余题型：顶层题干 >= 5 字，子题（parent_stem 非空）放宽为非空即可
     stem = str(raw.get("stem") or raw.get("question") or "").strip()
     if qtype != "composite" and len(stem) < (1 if parent_stem else 5):
         raise ValueError("题干过短" if not parent_stem else "子题题干不能为空")
-    stem = stem or parent_stem
+    return stem or parent_stem
 
+
+def _normalize_id(raw: dict[str, Any], idx: int, used_ids: set[str], prefix: str) -> str:
     raw_id = str(raw.get("id") or "").strip()
     if not raw_id:
         raw_id = f"custom-{idx}"
@@ -247,7 +244,11 @@ def _normalize_question(raw: Any, idx: int, used_ids: set[str], subject: str,
         raw_id = f"{prefix}__{raw_id}"
     if raw_id in used_ids and raw_id.startswith("custom-"):
         raw_id = f"custom-{idx}-{raw_id}"
+    return raw_id
 
+
+def _base_item(raw: dict[str, Any], qtype: str, stem: str, raw_id: str,
+               subject: str) -> dict[str, Any]:
     item: dict[str, Any] = {
         "id": raw_id,
         "type": qtype,
@@ -265,51 +266,88 @@ def _normalize_question(raw: Any, idx: int, used_ids: set[str], subject: str,
     }
     if not (1 <= item["difficulty"] <= 5):
         item["difficulty"] = 2
-
-    if qtype == "single":
-        choices = _parse_choices(raw)
-        ans = _parse_indices(raw.get("answer"), len(choices))
-        if len(ans) != 1:
-            raise ValueError("单选 answer 必须为单个下标")
-        if not (0 <= ans[0] < len(choices)):
-            raise ValueError("answer 下标越界")
-        item["choices"], item["answer"] = choices, ans[0]
-    elif qtype == "multiple":
-        choices = _parse_choices(raw)
-        ans = _parse_indices(raw.get("answer"), len(choices))
-        if not ans or any(not (0 <= a < len(choices)) for a in ans):
-            raise ValueError("多选 answer 必须为合法下标列表（≥1）")
-        item["choices"], item["answer"] = choices, sorted(set(ans))
-    elif qtype == "fill":
-        ans = raw.get("answer")
-        if isinstance(ans, list):
-            if not ans or any(str(a).strip() == "" for a in ans):
-                raise ValueError("填空 answer 不可为空")
-            item["answer"] = [str(a).strip() for a in ans]
-        elif isinstance(ans, str) and ans.strip():
-            item["answer"] = ans.strip()
-        else:
-            raise ValueError("填空 answer 必填（字符串或数组）")
-        if isinstance(raw.get("choices"), list):
-            item["choices"] = [str(c).strip() for c in raw["choices"]]
-    elif qtype == "subjective":
-        ans = str(raw.get("answer") or "").strip()
-        if not ans:
-            raise ValueError("主观题 answer 为参考答案，必填")
-        item["answer"] = ans
-        if isinstance(raw.get("choices"), list):
-            item["choices"] = [str(c).strip() for c in raw["choices"]]
-    elif qtype == "composite":
-        parts = raw.get("parts")
-        if not isinstance(parts, list) or not parts:
-            raise ValueError("大小题 parts 必须为非空数组")
-        item["parts"] = [
-            _normalize_question(p, i + 1, used_ids, subject, prefix=raw_id,
-                                parent_stem=stem)
-            for i, p in enumerate(parts)
-        ]
     return item
 
+
+def _answer_single(item: dict[str, Any], raw: dict[str, Any]) -> None:
+    choices = _parse_choices(raw)
+    ans = _parse_indices(raw.get("answer"), len(choices))
+    if len(ans) != 1:
+        raise ValueError("单选 answer 必须为单个下标")
+    if not (0 <= ans[0] < len(choices)):
+        raise ValueError("answer 下标越界")
+    item["choices"], item["answer"] = choices, ans[0]
+
+
+def _answer_multiple(item: dict[str, Any], raw: dict[str, Any]) -> None:
+    choices = _parse_choices(raw)
+    ans = _parse_indices(raw.get("answer"), len(choices))
+    if not ans or any(not (0 <= a < len(choices)) for a in ans):
+        raise ValueError("多选 answer 必须为合法下标列表（≥1）")
+    item["choices"], item["answer"] = choices, sorted(set(ans))
+
+
+def _answer_fill(item: dict[str, Any], raw: dict[str, Any]) -> None:
+    ans = raw.get("answer")
+    if isinstance(ans, list):
+        if not ans or any(str(a).strip() == "" for a in ans):
+            raise ValueError("填空 answer 不可为空")
+        item["answer"] = [str(a).strip() for a in ans]
+    elif isinstance(ans, str) and ans.strip():
+        item["answer"] = ans.strip()
+    else:
+        raise ValueError("填空 answer 必填（字符串或数组）")
+    if isinstance(raw.get("choices"), list):
+        item["choices"] = [str(c).strip() for c in raw["choices"]]
+
+
+def _answer_subjective(item: dict[str, Any], raw: dict[str, Any]) -> None:
+    ans = str(raw.get("answer") or "").strip()
+    if not ans:
+        raise ValueError("主观题 answer 为参考答案，必填")
+    item["answer"] = ans
+    if isinstance(raw.get("choices"), list):
+        item["choices"] = [str(c).strip() for c in raw["choices"]]
+
+
+def _answer_composite(item: dict[str, Any], raw: dict[str, Any], used_ids: set[str],
+                      subject: str, raw_id: str, stem: str) -> None:
+    parts = raw.get("parts")
+    if not isinstance(parts, list) or not parts:
+        raise ValueError("大小题 parts 必须为非空数组")
+    item["parts"] = [
+        _normalize_question(p, i + 1, used_ids, subject, prefix=raw_id,
+                            parent_stem=stem)
+        for i, p in enumerate(parts)
+    ]
+
+
+def _normalize_question(raw: Any, idx: int, used_ids: set[str], subject: str,
+                        prefix: str = "", parent_stem: str = "") -> dict[str, Any]:
+    """归一化单题（含 composite 递归子题）。prefix 用于复合题内部 id 命名空间。
+
+    R2-13：原实现圈复杂度 64，按「题型推断→题干→id→基础字段→分题型
+    答案」拆为上方小函数；校验顺序与错误文案保持不变（test_bank 守卫）。
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("必须为对象")
+    qtype = _infer_qtype(raw)
+    if qtype not in QUESTION_TYPES:
+        raise ValueError(f"未知题型 type={qtype}")
+    stem = _normalize_stem(raw, qtype, parent_stem)
+    raw_id = _normalize_id(raw, idx, used_ids, prefix)
+    item = _base_item(raw, qtype, stem, raw_id, subject)
+    if qtype == "single":
+        _answer_single(item, raw)
+    elif qtype == "multiple":
+        _answer_multiple(item, raw)
+    elif qtype == "fill":
+        _answer_fill(item, raw)
+    elif qtype == "subjective":
+        _answer_subjective(item, raw)
+    elif qtype == "composite":
+        _answer_composite(item, raw, used_ids, subject, raw_id, stem)
+    return item
 
 def _normalize_item(raw: Any, idx: int, used_ids: set[str], subject: str = "physics") -> dict[str, Any]:
     return _normalize_question(raw, idx, used_ids, subject)

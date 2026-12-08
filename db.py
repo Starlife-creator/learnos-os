@@ -205,25 +205,46 @@ def close_all_connections() -> None:
 
 
 @contextmanager
-def db():
+def db(write: bool = False):
+    """线程本地连接 + 事务边界。write=True 时同时持有 DB_LOCK（R2-15）。
+
+    此前写路径靠「调用方记得写 with DB_LOCK, db()」的约定自律（实测
+    存量写点确实都在锁内，但无机制保障）。新代码写库应直接用
+    db(write=True)：本线程首个 write 帧获取 DB_LOCK 并持有到该帧
+    退出，嵌套 write 帧只计数不重复获取；与外层已有的
+    `with DB_LOCK, db()` 混用安全（RLock 同线程可重入）。读路径仍用
+    db()，不付锁成本。
+    """
     conn = _thread_conn()
     depth = getattr(_TLS, "depth", 0)
-    if depth == 0:
-        # 最外层：负责事务边界（with conn 提交/回滚）
-        _TLS.depth = 1
-        try:
-            with conn:
+    holds_lock = False
+    if write:
+        if getattr(_TLS, "write_depth", 0) == 0:
+            DB_LOCK.acquire()
+            holds_lock = True
+        _TLS.write_depth = getattr(_TLS, "write_depth", 0) + 1
+    try:
+        if depth == 0:
+            # 最外层：负责事务边界（with conn 提交/回滚）
+            _TLS.depth = 1
+            try:
+                with conn:
+                    yield conn
+            finally:
+                _TLS.depth = 0
+        else:
+            # 嵌套 db()（如 handler 内调 rows()/row() 内部又开 db()）：
+            # 复用同一连接但不再套 `with conn`，避免内层提前 commit 破坏外层事务原子性。
+            _TLS.depth = depth + 1
+            try:
                 yield conn
-        finally:
-            _TLS.depth = 0
-    else:
-        # 嵌套 db()（如 handler 内调 rows()/row() 内部又开 db()）：
-        # 复用同一连接但不再套 `with conn`，避免内层提前 commit 破坏外层事务原子性。
-        _TLS.depth = depth + 1
-        try:
-            yield conn
-        finally:
-            _TLS.depth = depth
+            finally:
+                _TLS.depth = depth
+    finally:
+        if write:
+            _TLS.write_depth -= 1
+            if holds_lock:
+                DB_LOCK.release()
 
 
 def _v31_normalize_concept_ids(conn: sqlite3.Connection) -> int:
@@ -256,6 +277,18 @@ def _v31_normalize_concept_ids(conn: sqlite3.Connection) -> int:
     if changed:
         LOG.info("v31 已清洗 %d 行 concept_ids 格式", changed)
     return changed
+
+
+# 当前最新 schema 版本（新增迁移时同步 +1；init_db 快速路径据此判断）
+_LATEST_SCHEMA_VERSION = 38
+
+
+def _schema_is_current(conn: sqlite3.Connection) -> bool:
+    try:
+        row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+    except sqlite3.Error:
+        return False
+    return bool(row) and row[0] is not None and int(row[0]) >= _LATEST_SCHEMA_VERSION
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
@@ -1125,8 +1158,11 @@ def subject_exists(subject_id: str) -> bool:
 def init_db() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with DB_LOCK, db() as conn:
-        conn.executescript(SCHEMA)
-        _migrate(conn)
+        # R2-17 快速路径：schema 已是最新版时跳过 SCHEMA 全量执行与迁移
+        # 扫描（此前每次启动约 108 ms）；版本纪律保证最新版库结构完备。
+        if not _schema_is_current(conn):
+            conn.executescript(SCHEMA)
+            _migrate(conn)
         conn.executemany(
             "INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)",
             DEFAULT_SETTINGS.items(),

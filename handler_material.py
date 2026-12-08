@@ -248,7 +248,7 @@ class MaterialMixin:
         data = graph.load_graph(subject)
         # 附加绑定题数（looms_in）与实际掌握度：按学科过滤在 graph.progress_maps 内处理
         bound_map, mastery_map = graph.progress_maps(subject)
-        for node in data["nodes"]:
+        for node in data.get("nodes", []):
             nid = int(node["id"])
             node["looms_in"] = bound_map.get(nid, 0)
             node["mastery_est"] = round(mastery_map.get(nid, 0.0), 3)

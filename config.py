@@ -139,10 +139,19 @@ class SecretRedactor(logging.Filter):
 
 
 def setup_logging() -> None:
-    """配置控制台 + 滚动文件日志，并统一脱敏。幂等。"""
+    """配置控制台 + 滚动文件日志，并统一脱敏。幂等。
+
+    R2-16：级别可由 LEARNOS_LOG_LEVEL 覆盖（缺省 INFO，非法值回退）；
+    格式含线程名与完整日期，多线程日志可按请求/线程追溯；文件轮转
+    1 MB×3 → 5 MB×5，避免现场日志被过快冲掉。
+    """
     if LOG.handlers:
         return
-    LOG.setLevel(logging.INFO)
+    level_name = os.environ.get("LEARNOS_LOG_LEVEL", "INFO").strip().upper() or "INFO"
+    level = getattr(logging, level_name, None)
+    if not isinstance(level, int):
+        level = logging.INFO
+    LOG.setLevel(level)
     LOG.propagate = False
     # Windows 控制台默认 GBK，强制 UTF-8 避免中文日志乱码
     for stream in (sys.stdout, sys.stderr):
@@ -150,7 +159,8 @@ def setup_logging() -> None:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except (AttributeError, ValueError, OSError):
             pass
-    fmt = logging.Formatter("[%(asctime)s] %(levelname)s %(name)s: %(message)s", datefmt="%H:%M:%S")
+    fmt = logging.Formatter("[%(asctime)s] %(levelname)s %(name)s [%(threadName)s]: %(message)s",
+                            datefmt="%Y-%m-%d %H:%M:%S")
     redactor = SecretRedactor()
 
     ch = logging.StreamHandler()
@@ -159,7 +169,7 @@ def setup_logging() -> None:
     LOG.addHandler(ch)
 
     try:
-        fh = RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+        fh = RotatingFileHandler(LOG_FILE, maxBytes=5_000_000, backupCount=5, encoding="utf-8")
         fh.setFormatter(fmt)
         fh.addFilter(redactor)
         LOG.addHandler(fh)

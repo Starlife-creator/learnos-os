@@ -18,7 +18,8 @@
 from __future__ import annotations
 
 import json
-import re
+
+from jsonutil import parse_json_loose
 from pathlib import Path
 from typing import Any
 
@@ -298,11 +299,8 @@ def export_seed(subject: str, target_path: Path | None = None) -> Path:
         if pres:
             concept_obj["p"] = [id_to_name[p] for p in pres if p in id_to_name]
         # G2 判据/口试模板随导出反哺种子（ev/ap 可选键，老加载器忽略无碍）
-        try:
-            ev_list = json.loads(n.get("evidence") or "[]")
-            ev_list = [str(x) for x in ev_list] if isinstance(ev_list, list) else []
-        except (json.JSONDecodeError, TypeError):
-            ev_list = []
+        ev_parsed = parse_json_loose(n.get("evidence"), [])
+        ev_list = [str(x) for x in ev_parsed] if isinstance(ev_parsed, list) else []
         if ev_list:
             concept_obj["ev"] = ev_list
         ap = (n.get("assessment_prompt") or "").strip()
@@ -1013,19 +1011,6 @@ def update_evidence(concept_id: int, evidence: list[str] | None,
                 f"UPDATE concepts SET {', '.join(sets)} WHERE id = ?",
                 (*params, concept_id))
     return bool(cur and cur.rowcount > 0)
-
-
-def concept_evidence(concept_id: int) -> dict[str, Any]:
-    """G2：读取单个概念的判据与口试模板（evidence JSON → 列表）。"""
-    r = row("SELECT evidence, assessment_prompt FROM concepts WHERE id = ?", (concept_id,))
-    if not r:
-        return {"evidence": [], "assessment_prompt": ""}
-    try:
-        ev = json.loads(r["evidence"] or "[]")
-        ev = [str(x) for x in ev] if isinstance(ev, list) else []
-    except (json.JSONDecodeError, TypeError):
-        ev = []
-    return {"evidence": ev, "assessment_prompt": str(r["assessment_prompt"] or "")}
 
 
 _mentions_cache: dict[str, tuple[str, list[dict[str, Any]]]] = {}

@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import json
+
+from jsonutil import parse_json_loose
 import re
 import shutil
 from datetime import date, timedelta
@@ -106,22 +108,13 @@ def get_problem(problem_id: int) -> dict[str, Any]:
     item = row("SELECT * FROM problems WHERE id = ?", (problem_id,))
     if not item:
         raise ProblemsError("题目不存在", 404)
-    try:
-        item["tags"] = json.loads(item["tags"]) if item["tags"] else []
-    except (json.JSONDecodeError, TypeError):
-        item["tags"] = []
-    try:
-        item["variants"] = json.loads(item["variants"]) if item["variants"] else []
-    except (json.JSONDecodeError, TypeError):
-        item["variants"] = []
+    item["tags"] = parse_json_loose(item.get("tags"), [])
+    item["variants"] = parse_json_loose(item.get("variants"), [])
     # A2：concept_ids 解析 + 先修掌握度告警
     item["concept_ids"] = graph.concept_ids_to_list(item.get("concept_ids") or "")
     item["prereq_warnings"] = graph.prereq_warnings(problem_id)
     # A8：一题多解
-    try:
-        item["methods"] = json.loads(item["methods"]) if item.get("methods") else []
-    except (json.JSONDecodeError, TypeError):
-        item["methods"] = []
+    item["methods"] = parse_json_loose(item.get("methods"), [])
     # A5：Feynman 自评表（已保存的最新一条）
     feynman = row(
         "SELECT self_review FROM oral_sessions "

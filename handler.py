@@ -641,8 +641,9 @@ class Handler(MaterialMixin, LearnMixin, OralMixin, ProblemsMixin, ReviewsMixin,
                     # 资料导入直传文本可到 8MB（与拍照上传一致），其余接口维持 1MB
                     limit = 8_000_000 if path == "/api/material/analyze" else 1_000_000
                     data = self.read_json(max_bytes=limit)
-                    if isinstance(data, dict) and data.get("subject"):
-                        self.subject = self._valid_subject(str(data["subject"]))
+                    _subj = data.get("subject") if isinstance(data, dict) else None
+                    if _subj:
+                        self.subject = self._valid_subject(str(_subj))
                     getattr(self, method)(*args, data)
                 else:
                     # 无请求体路由（如 /api/export/challenge）：不读 JSON，避免空体崩溃

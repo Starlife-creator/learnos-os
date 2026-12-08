@@ -9,6 +9,8 @@ from __future__ import annotations
 import csv
 import io
 import json
+
+from jsonutil import parse_json_loose
 from typing import Any
 
 from db import row, rows
@@ -24,10 +26,7 @@ def _fetch_problems(subject: str) -> list[dict[str, Any]]:
     out = []
     for p in data:
         d = dict(p)
-        try:
-            d["tags"] = json.loads(d["tags"]) if d["tags"] else []
-        except (json.JSONDecodeError, TypeError):
-            d["tags"] = []
+        d["tags"] = parse_json_loose(d.get("tags"), [])
         out.append(d)
     return out
 

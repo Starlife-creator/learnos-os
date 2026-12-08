@@ -156,11 +156,3 @@ def clear_key() -> None:
 def key_file_exists() -> bool:
     return KEY_FILE.exists()
 
-
-def migrate_db_key_out(settings: dict[str, str]) -> None:
-    """把旧版存于 DB settings 表的 api_key 迁移到 keys.enc 后清除。
-
-    迁移需要口令；无口令或依赖缺失时仅清除 DB 中的密钥（不落明文）。
-    返回后 settings 中不再包含 api_key 明文。
-    """
-    settings.pop("api_key", None)
