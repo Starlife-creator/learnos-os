@@ -248,9 +248,21 @@ function searchPaletteKeys(e) {
   }
 }
 
+// H2：暴露模式下读/写接口均需 Bearer 令牌。令牌由用户在浏览器输入一次，
+// 存 localStorage（键 apiToken），之后自动附着；401 时弹框索取并重试一次。
+function _apiToken() { try { return localStorage.getItem('apiToken') || ''; } catch (_) { return ''; } }
+function _askApiToken() {
+  const entered = window.prompt(t('msg.apiTokenPrompt'));
+  const tok = entered ? entered.trim() : '';
+  if (tok) { try { localStorage.setItem('apiToken', tok); } catch (_) {} }
+  return tok;
+}
+
 async function api(path, opts = {}) {
   const method = (opts.method || 'GET').toUpperCase();
   const headers = { 'Content-Type': 'application/json', [X_HEADER]: X_VALUE };
+  const _tok0 = _apiToken();
+  if (_tok0) headers['Authorization'] = 'Bearer ' + _tok0;
   // 写操作携带幂等键，避免网络重试产生重复数据
   if (method !== 'GET') headers['X-Request-Id'] = uid();
   // 导出/还原端点注入导出令牌（§16.6，令牌取自 /api/bootstrap）
@@ -266,7 +278,15 @@ async function api(path, opts = {}) {
   const doFetch = () => fetch(API + url, { method, headers, body, cache: 'no-store', signal: opts.signal })
     .catch(e => { fetchFailed = true; throw e; });
   try {
-    const res = await doFetch();
+    let res = await doFetch();
+    if (res.status === 401) {
+      // 暴露模式未带/带错令牌：向用户索取一次并重试（取消则按原错误抛出）
+      const entered = _askApiToken();
+      if (entered) {
+        headers['Authorization'] = 'Bearer ' + entered;
+        res = await doFetch();
+      }
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || t('msg.requestFail'));
     return data;

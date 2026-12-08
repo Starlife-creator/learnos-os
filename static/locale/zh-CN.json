@@ -567,6 +567,7 @@
   "review.viewProblem": "查看题目",
   "msg.rescheduledToday": "已提前到今天复习",
   "msg.requestFail": "请求失败",
+  "msg.apiTokenPrompt": "服务器处于暴露模式，请输入访问令牌（LEARNOS_API_TOKEN）：",
   "msg.networkError": "网络异常，请检查连接后重试",
   "tag.aiSuggest": "AI 建议（置信度不足 0.9），保存确认后生效",
   "tag.hintPending": "AI 建议已加入（{n} 项置信度低于 0.9），保存即确认采纳；不想要可直接删除。",

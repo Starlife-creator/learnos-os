@@ -567,6 +567,7 @@
   "review.viewProblem": "View problem",
   "msg.rescheduledToday": "Rescheduled to today",
   "msg.requestFail": "Request failed",
+  "msg.apiTokenPrompt": "Server is in exposed mode. Enter the access token (LEARNOS_API_TOKEN):",
   "msg.networkError": "Network error — please check your connection and try again",
   "tag.aiSuggest": "AI suggestion (confidence < 0.9), takes effect after save",
   "tag.hintPending": "AI suggestions added ({n} below 0.9 confidence) — save to confirm, delete to discard.",

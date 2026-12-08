@@ -110,7 +110,8 @@ class Handler(MaterialMixin, LearnMixin, OralMixin, ProblemsMixin, ReviewsMixin,
         (r"/api/models/probe", "_handle_models_probe"),
         (r"/api/rag/docs", "_handle_rag_docs"),
         (r"/api/rag/search", "_handle_rag_search"),
-        (r"/api/rag/open", "_handle_rag_open"),
+        # 注：/api/rag/open 已迁至 POST_ROUTES（审计 H3）：它会在用户电脑上
+        # 打开本地文件（副作用），不应挂在无校验的 GET 上。
         (r"/api/trash", "_handle_trash_list"),
         (r"/api/learn/materials", "_handle_learn_materials"),
         (r"/api/learn/materials/(\d+)/content", "_handle_learn_content"),
@@ -152,6 +153,7 @@ class Handler(MaterialMixin, LearnMixin, OralMixin, ProblemsMixin, ReviewsMixin,
         (r"/api/ai/concept-explanation", "_handle_concept_explanation", True),
         (r"/api/ai/context/estimate", "_handle_context_estimate", True),
         (r"/api/rag/ingest", "_handle_rag_ingest", True),
+        (r"/api/rag/open", "_handle_rag_open", True),
         (r"/api/rag/doc/(\d+)/restore", "_handle_rag_restore", False),
         (r"/api/exam/papers/(\d+)/questions", "_handle_exam_add_questions", True),
         (r"/api/exam/papers", "_handle_exam_create", True),
@@ -335,6 +337,18 @@ class Handler(MaterialMixin, LearnMixin, OralMixin, ProblemsMixin, ReviewsMixin,
         path = urlparse(self.path).path
         self.subject = self._subject_from_qs()
         try:
+            # 审计 H2：暴露模式下读接口与 /media 同样要求 Bearer 令牌——
+            # 此前仅写操作校验，局域网任何人可读走全部学习数据与照片。
+            # /api/health 只回版本号，豁免；静态资源不含数据，照常开放
+            # （前端需先加载页面才能让用户输入令牌）。
+            if (
+                auth.is_exposed()
+                and path != "/api/health"
+                and (path.startswith("/api/") or path.startswith("/media/"))
+                and not auth.bearer_ok(self.headers.get("Authorization", ""))
+            ):
+                self.json_response({"error": "暴露模式下读接口需要有效的 Bearer 令牌"}, 401)
+                return
             for pattern, method in Handler.GET_ROUTES:
                 match = re.fullmatch(pattern, path)
                 if not match:

@@ -10,7 +10,8 @@ function ragSourcesHtml(sources) {
 
 async function openRagSource(encPath) {
   try {
-    await api(`/api/rag/open?path=${encPath}`);
+    // H3：打开本机文件有副作用，端点已迁至 POST，path 走请求体
+    await api('/api/rag/open', { method: 'POST', body: { path: decodeURIComponent(encPath) } });
   } catch(e) { toast(e.message, 'error'); }
 }
 

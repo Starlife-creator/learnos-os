@@ -217,11 +217,14 @@ class MaterialMixin:
             item["total_chunks"] = doc["chunk_count"] if doc else 0
         self.json_response({"items": items})
 
-    def _handle_rag_open(self) -> None:
-        """B3：溯源跳转——打开已摄取文档的本地文件（仅限登记路径）。"""
+    def _handle_rag_open(self, data: dict[str, Any]) -> None:
+        """B3：溯源跳转——打开已摄取文档的本地文件（仅限登记路径）。
+
+        审计 H3：该端点有本机副作用（在用户电脑上打开文件），已由 GET
+        迁至 POST（走 do_POST 的 _write_auth_ok 闸门），path 走请求体。
+        """
         import rag
-        qs = parse_qs(urlparse(self.path).query)
-        path = qs.get("path", [""])[0]
+        path = str(data.get("path", ""))
         fp = rag._safe_relative(path)
         if not fp or str(fp) not in rag.registered_paths() or not fp.is_file():
             self.json_response({"error": "路径未登记或不存在"}, 400)
