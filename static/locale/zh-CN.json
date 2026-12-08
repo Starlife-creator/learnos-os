@@ -814,6 +814,7 @@
   "fsrs.resetOk": "已重置为默认参数",
   "fsrs.resetFail": "重置失败",
   "set.saved": "设置已保存",
+  "set.savedWithRejected": "部分设置未生效（值不合法）：{f}",
   "set.connOk": "连接成功: {r}",
   "set.connFail": "连接失败: {m}",
   "export.backup": "已导出全量备份（含考试/知识图谱/口语/复习）",

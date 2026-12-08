@@ -70,6 +70,7 @@ def _retention_key(subject: str = "") -> str:
 _PARAM_CACHE: dict[str, object] | None = None
 _TRAIN_STATE: dict[str, object] = {"running": False, "result": None, "error": None}
 _PARAM_LOCK = threading.Lock()  # C1c：保护 _PARAM_CACHE（双重检查，避免并发重复解析）
+_TRAIN_LOCK = threading.Lock()  # 审计 M3：保护 _TRAIN_STATE 的检查-置位原子性
 
 
 def _invalidate() -> None:
@@ -454,22 +455,30 @@ def train_parameters(
 
 
 def train_async(reviews: list[tuple[int, int, str]]) -> bool:
-    """后台线程训练（不阻塞 HTTP 请求）。已在训练 → False。"""
-    if _TRAIN_STATE["running"]:
-        return False
-    _TRAIN_STATE["result"] = None
-    _TRAIN_STATE["error"] = None
+    """后台线程训练（不阻塞 HTTP 请求）。已在训练 → False。
+
+    审计 M3：running 标志原先在子线程内才置位，两个并发请求可同时通过
+    检查、各起一条训练线程互相覆盖。改为在调用线程内加锁原子地
+    检查+置位，子线程只负责收尾。
+    """
+    with _TRAIN_LOCK:
+        if _TRAIN_STATE["running"]:
+            return False
+        _TRAIN_STATE["running"] = True
+        _TRAIN_STATE["result"] = None
+        _TRAIN_STATE["error"] = None
 
     def _run() -> None:
-        _TRAIN_STATE["running"] = True
         try:
             ok, payload = train_parameters(reviews)
-            if ok:
-                _TRAIN_STATE["result"] = payload
-            else:
-                _TRAIN_STATE["error"] = payload
+            with _TRAIN_LOCK:
+                if ok:
+                    _TRAIN_STATE["result"] = payload
+                else:
+                    _TRAIN_STATE["error"] = payload
         finally:
-            _TRAIN_STATE["running"] = False
+            with _TRAIN_LOCK:
+                _TRAIN_STATE["running"] = False
 
     threading.Thread(target=_run, daemon=True).start()
     return True

@@ -195,6 +195,7 @@ def restore_backup(raw: str) -> dict[str, Any]:
     # A1（P2 修复）：swap + refill 全程持 DB_LOCK，串行化并发还原/写入，
     # 消除「已 rename / 未 init_db」半替换态与 Windows 文件柄锁冲突。
     counts: dict[str, int] = {}
+    dropped_columns: dict[str, list[str]] = {}
     with DB_LOCK:
         close_all_connections()
         if _db_path.is_file():
@@ -226,15 +227,50 @@ def restore_backup(raw: str) -> dict[str, Any]:
                 sql = _table_sql(conn, t)
                 if not sql:
                     continue
-                cols = [c for c in rows_in[0].keys() if c in {r[1] for r in conn.execute(f'PRAGMA table_info("{t}")')}]
+                # 审计 M6：列集合必须取全表行的键并集——原先只看首行，
+                # 后续行独有的列会被静默丢弃。不在当前表结构中的列无法
+                # 回填，收集到 dropped_columns 随结果回传，不再无声截断。
+                info = conn.execute(f'PRAGMA table_info("{t}")').fetchall()
+                table_cols = {r[1] for r in info}
+                defaults = {r[1]: r[4] for r in info}
+                all_keys: set[str] = set()
+                for r in rows_in:
+                    if isinstance(r, dict):
+                        all_keys.update(r.keys())
+                ordered = [c for c in rows_in[0].keys() if c in table_cols]
+                cols = ordered + sorted((all_keys & table_cols) - set(ordered))
+                dropped = sorted(all_keys - table_cols)
+                if dropped:
+                    dropped_columns[t] = dropped
+                    LOG.warning("还原表 %s 丢弃当前结构不存在的列: %s", t, dropped)
                 if not cols:
                     continue
+
+                def _fill(r: dict[str, Any], c: str) -> Any:
+                    # 行缺该列时以表结构默认值回填（显式 NULL 会绕过 DEFAULT
+                    # 并撞 NOT NULL 约束）；无默认值的列只能填 None。
+                    if c in r:
+                        return r[c]
+                    d = defaults.get(c)
+                    if d is None:
+                        return None
+                    s = str(d).strip()
+                    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+                        return s[1:-1].replace("''", "'")
+                    try:
+                        return int(s)
+                    except ValueError:
+                        try:
+                            return float(s)
+                        except ValueError:
+                            return None
+
                 conn.execute("DELETE FROM " + t)
                 placeholders = ",".join("?" for _ in cols)
                 col_sql = ",".join(f'"{c}"' for c in cols)
                 conn.executemany(
                     f'INSERT INTO "{t}" ({col_sql}) VALUES ({placeholders})',
-                    [tuple(r.get(c) for c in cols) for r in rows_in],
+                    [tuple(_fill(r, c) for c in cols) for r in rows_in],
                 )
                 counts[t] = len(rows_in)
         # FK 必须在事务外恢复：PRAGMA foreign_keys 在事务内是静默 no-op，
@@ -244,4 +280,4 @@ def restore_backup(raw: str) -> dict[str, Any]:
             conn.execute("PRAGMA foreign_keys = ON")
     LOG.info("还原完成: %s", counts)
     # C1：向调用方可见的完整性状态（旧格式缺 sha256 时为 unchecked，不再只是静默日志）
-    return {"restored": counts, "integrity": integrity}
+    return {"restored": counts, "integrity": integrity, "dropped_columns": dropped_columns}

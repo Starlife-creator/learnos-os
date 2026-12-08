@@ -444,8 +444,13 @@ async function saveSettings() {
   const master = document.getElementById('setMasterPassword').value;
   if (master) body.master_password = master;
   try {
-    await api('/api/settings', { method: 'PUT', body });
-    toast(t('set.saved'));
+    const r = await api('/api/settings', { method: 'PUT', body });
+    // M5：后端回传被拒字段（非法值未生效），必须提示而不是假装全保存成功
+    if (r.rejected && r.rejected.length) {
+      toast(t('set.savedWithRejected').replace('{f}', r.rejected.map(x => x.key).join(', ')), 'error');
+    } else {
+      toast(t('set.saved'));
+    }
     loadSettings();
   } catch(e) { toast(e.message, 'error'); }
 }

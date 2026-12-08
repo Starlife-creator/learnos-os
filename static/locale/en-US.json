@@ -814,6 +814,7 @@
   "fsrs.resetOk": "Reset to default params",
   "fsrs.resetFail": "Reset failed",
   "set.saved": "Settings saved",
+  "set.savedWithRejected": "Some settings were rejected (invalid values): {f}",
   "set.connOk": "Connected: {r}",
   "set.connFail": "Connection failed: {m}",
   "export.backup": "Full backup exported (exams/graph/oral/reviews)",

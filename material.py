@@ -707,9 +707,21 @@ def save_upload(name: str, stream, content_length: int = 0,
         raise ValueError("文件名不合法")
     uploads = APP_DIR / "uploads"
     uploads.mkdir(exist_ok=True)
-    target = uploads / safe
+    # 审计 M4：同名文件不得静默覆盖（已摄取资料会被无提示替换）。以 "xb"
+    # 原子排他创建，冲突时自动追加 _1、_2… 后缀唯一化。
+    stem, dot, ext = safe.rpartition(".")
+    candidate = safe
+    n = 0
+    while True:
+        target = uploads / candidate
+        try:
+            out = open(target, "xb")
+            break
+        except FileExistsError:
+            n += 1
+            candidate = f"{stem}_{n}.{ext}" if dot else f"{safe}_{n}"
     written = 0
-    with open(target, "wb") as out:
+    with out:
         while written < content_length:
             chunk = stream.read(min(64 * 1024, content_length - written))
             if not chunk:

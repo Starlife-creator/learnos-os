@@ -913,11 +913,15 @@ class Handler(MaterialMixin, LearnMixin, OralMixin, ProblemsMixin, ReviewsMixin,
         # 配置单一真相源（§16.3）：白名单与 coercion 全部来自 config.SETTINGS_SCHEMA，
         # 不再手写 allowed 集合，避免两处定义漂移。
         values = []
+        rejected: list[dict[str, str]] = []
         for key in SETTINGS_SCHEMA:
             if key in data:
                 try:
                     value = coerce_setting(key, data[key], valid_subject_fn=self._valid_subject)
-                except ValueError:
+                except ValueError as exc:
+                    # 审计 M5：非法值不得静默吞掉后仍报成功——收集被拒字段，
+                    # 在响应中回传，前端据此提示用户哪些设置未生效。
+                    rejected.append({"key": key, "reason": str(exc)})
                     continue
                 values.append((key, value))
         save_settings(values)
@@ -932,7 +936,11 @@ class Handler(MaterialMixin, LearnMixin, OralMixin, ProblemsMixin, ReviewsMixin,
             if key and key != "••••••••":
                 save_key(key, master_password)
         invalidate_settings_cache()
-        self.json_response({"ok": True, "has_api_key": bool(display_settings().get("has_api_key"))})
+        self.json_response({
+            "ok": True,
+            "has_api_key": bool(display_settings().get("has_api_key")),
+            "rejected": rejected,
+        })
 
     def do_DELETE(self) -> None:
         if not self._write_auth_ok():
