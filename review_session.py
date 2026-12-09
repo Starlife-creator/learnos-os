@@ -63,10 +63,16 @@ def queue(subject: str, *, plain: bool = False) -> dict[str, Any]:
         WHERE r.completed = 0 AND p.subject = ? ORDER BY r.due_date ASC
     """, (subject,))
     # A5：带未清漏点的题目标 Feynman 徽章（下次复习优先重考漏点）
-    feynman_sessions = rows(
-        "SELECT problem_id, self_review FROM oral_sessions "
-        "WHERE mode = 'feynman' AND self_review != ''"
-    )
+    # 只取本次队列涉及题目的会话——旧实现每次拉全部 feynman 会话在
+    # Python 里逐行解析 JSON，队列页成本随历史会话总量增长（R3 审计）。
+    queue_pids = [int(it["problem_id"]) for it in items]
+    feynman_sessions = []
+    if queue_pids:
+        marks = ",".join("?" for _ in queue_pids)
+        feynman_sessions = rows(
+            "SELECT problem_id, self_review FROM oral_sessions "
+            f"WHERE mode = 'feynman' AND self_review != '' AND problem_id IN ({marks})",
+            tuple(queue_pids))
     gap_counts: dict[int, int] = {}
     for fs in feynman_sessions:
         try:
@@ -102,7 +108,7 @@ def today_summary(subject: str) -> dict[str, Any]:
     today = local_today().isoformat()
     done = rows("""
         SELECT r.result, p.error_type FROM reviews r JOIN problems p ON p.id = r.problem_id
-        WHERE r.completed = 1 AND r.created_at >= ? AND p.subject = ?
+        WHERE r.completed = 1 AND COALESCE(r.completed_at, r.created_at) >= ? AND p.subject = ?
     """, (today + "T00:00:00", subject))
     due_tomorrow = row("""
         SELECT COUNT(*) AS count FROM reviews WHERE completed = 0 AND due_date <= ?
@@ -139,6 +145,10 @@ def complete(review_id: int, rating: Any, subject: str) -> dict[str, Any]:
     review = row("SELECT * FROM reviews WHERE id = ?", (review_id,))
     if not review:
         raise ReviewError("复习任务不存在", 404)
+    if review["completed"]:
+        # 双击/双提交/重试重放：同一复习行只能完成一次。旧实现不校验，
+        # 二次提交会再插入一行后继并把调度多推进一轮（R3 审计 F3）。
+        raise ReviewError("该复习任务已完成，请勿重复提交", 409)
     rating = max(1, min(4, int(rating)))
     problem = row("SELECT ease_factor, repetition, state, stability, difficulty FROM problems WHERE id = ?",
                   (review["problem_id"],)) or {}
@@ -155,8 +165,14 @@ def complete(review_id: int, rating: Any, subject: str) -> dict[str, Any]:
         subject=subject,
     )
     next_due = result.next_due
+    stamp = now()
     with DB_LOCK, db() as conn:
-        conn.execute("UPDATE reviews SET completed = 1, result = ? WHERE id = ?", (str(rating), review_id))
+        cur = conn.execute(
+            "UPDATE reviews SET completed = 1, result = ?, completed_at = ? "
+            "WHERE id = ? AND completed = 0", (str(rating), stamp, review_id))
+        if cur.rowcount == 0:
+            # 锁外预检与落库之间的竞态兜底：已被并发请求完成。
+            raise ReviewError("该复习任务已完成，请勿重复提交", 409)
         conn.execute(
             "INSERT INTO reviews(problem_id, due_date, interval_days, variant_id, created_at) VALUES (?, ?, ?, ?, ?)",
             (review["problem_id"], next_due, result.interval_days, int(review["variant_id"] or 0), now()),

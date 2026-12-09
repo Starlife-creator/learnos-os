@@ -207,6 +207,10 @@ def _scheduler(subject: str = "") -> Scheduler:
         LOG.warning("FSRS 参数校验失败（用默认）: %s", exc)
         scheduler = Scheduler(desired_retention=retention,
                               learning_steps=(), relearning_steps=(), enable_fuzzing=False)
+        # R3 审计：降级出的默认参数 Scheduler 不能存在训练参数的键下，
+        # 否则参数文件修好后同一进程仍会命中这台降级调度器。改存默认键。
+        cache_key = (subject, retention,
+                     tuple(float(p) for p in DEFAULT_PARAMETERS))
     _SCHEDULER_CACHE[cache_key] = scheduler
     return scheduler
 
@@ -623,6 +627,13 @@ def train_async(reviews: list[tuple[int, int, str]]) -> bool:
                     _TRAIN_STATE["result"] = payload
                 else:
                     _TRAIN_STATE["error"] = payload
+        except Exception as exc:
+            # train_parameters 预期返回 (bool, payload)，但未预料的异常旧
+            # 实现会让 error/result 都为空——状态页只显示「没在训练」，
+            # 用户无从知道训练已崩（R3 审计）。
+            LOG.warning("FSRS 训练线程异常: %s", exc)
+            with _TRAIN_LOCK:
+                _TRAIN_STATE["error"] = {"reason": f"训练异常：{exc}"}
         finally:
             with _TRAIN_LOCK:
                 _TRAIN_STATE["running"] = False

@@ -53,6 +53,10 @@ def state() -> dict[str, Any]:
     total_reviews = sum(r["reviews"] for r in rows)
     streak = 0
     cursor = local_today()
+    # 与 reports.streak 同口径：今天尚无记录时从昨天起算，否则每天早上
+    # 打开都是 0 天，连胜徽章也永远点不亮（R3 审计 F10）。
+    if cursor.isoformat() not in daily:
+        cursor -= timedelta(days=1)
     while cursor.isoformat() in daily:
         streak += 1
         cursor -= timedelta(days=1)

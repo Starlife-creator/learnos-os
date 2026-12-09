@@ -131,7 +131,7 @@ def monthly_report(subject: str = "physics") -> dict[str, Any]:
             errs = conn.execute("""
                 SELECT p.error_type AS et, COUNT(*) AS c
                 FROM reviews r JOIN problems p ON p.id = r.problem_id
-                WHERE r.completed = 1 AND p.subject = ? AND date(r.created_at) >= ?
+                WHERE r.completed = 1 AND p.subject = ? AND date(COALESCE(r.completed_at, r.created_at)) >= ?
                 GROUP BY p.error_type ORDER BY c DESC LIMIT 5
             """, (subject, month_start.isoformat())).fetchall()
             dailies = conn.execute("""

@@ -280,7 +280,7 @@ def _v31_normalize_concept_ids(conn: sqlite3.Connection) -> int:
 
 
 # 当前最新 schema 版本（新增迁移时同步 +1；init_db 快速路径据此判断）
-_LATEST_SCHEMA_VERSION = 39
+_LATEST_SCHEMA_VERSION = 40
 
 
 def _schema_is_current(conn: sqlite3.Connection) -> bool:
@@ -840,7 +840,7 @@ def _migrate_v21_30(conn: sqlite3.Connection, current: int) -> None:
     # 写入端已统一为 graph.concept_csv()，此处只做一次性数据清洗。
 
 
-def _migrate_v31_39(conn: sqlite3.Connection, current: int) -> None:
+def _migrate_v31_40(conn: sqlite3.Connection, current: int) -> None:
     if current < 31:
         _v31_normalize_concept_ids(conn)
         # 索引取舍全部经实测（computer 学科，concept_links 10774 行 / hints）：
@@ -1071,12 +1071,56 @@ def _migrate_v31_39(conn: sqlite3.Connection, current: int) -> None:
         conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (39, ?)", (now(),))
         LOG.info("数据库已迁移到 v39 (卡片图片挖空：image_path/occlusions 列)")
 
+    # v40: reviews 增 completed_at（R3 审计 F2）——旧语义下 reviews 行的
+    #   created_at 是「本行被创建的时刻」，即上一轮复习完成（或题目新建）的
+    #   时刻，而不是本轮复习完成的时刻；今日小结/周月报/连续天数/FSRS 训练
+    #   时间戳全部整体错位一轮。complete() 的不变量是「完成即插入后继行」，
+    #   故历史行的真实完成时刻 = 后继行的 created_at，可精确回填；无后继行
+    #   的已完成行（旧版本/手工数据）留 NULL，消费侧统一 COALESCE 回退。
+    #   review_log 视图把 COALESCE(completed_at, created_at) 仍以
+    #   created_at 之名暴露，下游口径零改动即纠正。
+    if current < 40:
+        has_reviews = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reviews'").fetchone()
+        rcols = ({r[1] for r in conn.execute("PRAGMA table_info(reviews)").fetchall()}
+                 if has_reviews else set())
+        if has_reviews and "completed_at" not in rcols:
+            conn.execute("ALTER TABLE reviews ADD COLUMN completed_at TEXT")
+            conn.execute("""
+                UPDATE reviews SET completed_at = (
+                    SELECT MIN(n.created_at) FROM reviews n
+                    WHERE n.problem_id = reviews.problem_id AND n.id > reviews.id)
+                WHERE completed = 1
+            """)
+            conn.execute("DROP VIEW IF EXISTS review_log")
+            conn.execute("""
+                CREATE VIEW review_log AS
+                SELECT 'problem' AS item_type, r.problem_id AS item_id, p.subject AS subject,
+                       CAST(r.result AS INTEGER) AS rating,
+                       COALESCE(r.completed_at, r.created_at) AS created_at,
+                       r.due_date AS due_date, r.interval_days AS interval_days,
+                       r.id AS log_id
+                  FROM reviews r JOIN problems p ON p.id = r.problem_id
+                 WHERE r.completed = 1
+                UNION ALL
+                SELECT 'card', cr.card_id, c.subject, cr.rating, cr.created_at,
+                       cr.due_date, cr.interval_days, cr.id
+                  FROM card_reviews cr JOIN cards c ON c.id = cr.card_id
+                 WHERE cr.undone = 0
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_reviews_problem_completed
+                ON reviews(problem_id, completed)
+            """)
+        conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (40, ?)", (now(),))
+        LOG.info("数据库已迁移到 v40 (reviews.completed_at + review_log 口径纠正)")
+
 
 _MIGRATION_STEPS = (
     _migrate_v1_10,
     _migrate_v11_20,
     _migrate_v21_30,
-    _migrate_v31_39,
+    _migrate_v31_40,
 )
 
 
