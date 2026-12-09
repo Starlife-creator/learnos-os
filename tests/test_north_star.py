@@ -18,7 +18,7 @@ import reports
 
 _TMP = Path(__file__).resolve().parent / ".tmp"
 _TMP.mkdir(exist_ok=True)
-TODAY = date.today()
+TODAY = config.local_today()  # R2-8：与生产代码同一业务日期入口
 
 
 def _day(days_ago: int) -> str:
@@ -46,6 +46,9 @@ class NorthStarTestBase(unittest.TestCase):
             conn.execute("DELETE FROM reviews")
             conn.execute("DELETE FROM problems")
             conn.execute("DELETE FROM settings WHERE key LIKE 'fsrs_desired_retention%'")
+        # R2-4：裸 SQL 改 settings 后必须让 fsrs_bridge 保持率缓存失效，
+        # 与 backup 恢复/合并路径的钩子同一约定。
+        fsrs_bridge._invalidate_retention_cache()
 
     def _problem(self, title: str, mastery: int = 3, repetition: int = 0) -> int:
         with db.DB_LOCK, db.db() as conn:

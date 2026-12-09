@@ -15,11 +15,13 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date
 from typing import Any
 
-from config import LOG
+from config import LOG, local_today
 from db import DB_LOCK, db, now, row, rows
+from jsonutil import parse_json_loose
 from scheduler import schedule_review
 import fsrs_bridge
 import graph
@@ -27,9 +29,64 @@ import trash
 
 _QA_SUFFIX = "请先合上资料，用自己的话解释或默写答案，再翻面对照。"
 
+# Anki 式完形填空语法：{{c1::答案}} 或 {{c1::答案::提示}}
+_CLOZE_RE = re.compile(r"\{\{c(\d+)::(.*?)(?:::([^{}]*))?\}\}", re.DOTALL)
+_CLOZE_BLANK = "______"
+
+
+def parse_cloze(text: str) -> list[dict[str, str]]:
+    """解析 {{cN::答案(::提示)?}} 语法（审计 P3-1），按编号展开为 cloze 卡。
+
+    语义同 Anki：每个不同编号 N 生成一张卡——该编号的挖空替换为
+    ______（有提示时附注），其余编号的挖空直接显示内容；answer 为
+    该编号的挖空内容（同编号多处时取首处）。无合法挖空返回空列表。
+    """
+    matches = list(_CLOZE_RE.finditer(str(text or "")))
+    if not matches:
+        return []
+    numbers = sorted({int(m.group(1)) for m in matches})
+    out: list[dict[str, str]] = []
+    for n in numbers:
+        answer = ""
+        for m in matches:
+            if int(m.group(1)) == n:
+                answer = m.group(2).strip()
+                break
+
+        def _sub(m: re.Match, _n: int = n) -> str:
+            if int(m.group(1)) == _n:
+                hint = (m.group(3) or "").strip()
+                return f"{_CLOZE_BLANK}（{hint}）" if hint else _CLOZE_BLANK
+            return m.group(2)
+
+        cue = _CLOZE_RE.sub(_sub, str(text)).strip()
+        if cue and answer:
+            out.append({"cue": cue, "answer": answer})
+    return out
+
+
+def create_cloze_cards(subject: str, concept_id: int, text: str,
+                       source: str = "manual") -> dict[str, Any]:
+    """把含 {{cN::}} 语法的文本展开落库为多张 cloze 卡。
+
+    重复/泄题的单张跳过并计数（与 Anki 导入同一容错策略），不中断整批。
+    返回 {"ids": [...], "skipped": n}；无合法挖空时 ids 为空。
+    """
+    ids: list[int] = []
+    skipped = 0
+    for item in parse_cloze(text):
+        try:
+            ids.append(create_card(None, subject, concept_id, item["cue"],
+                                   item["answer"], kind="cloze",
+                                   source=source))
+        except ValueError as exc:
+            LOG.info("cloze 展开跳过一张卡: %s", exc)
+            skipped += 1
+    return {"ids": ids, "skipped": skipped}
+
 
 def _due_today() -> str:
-    return date.today().isoformat()
+    return local_today().isoformat()
 
 
 def concept_lookup(concept_id: int) -> dict[str, Any] | None:
@@ -51,6 +108,7 @@ def list_cards(subject: str, status: str = "") -> list[dict[str, Any]]:
             "WHERE c.subject = ? ORDER BY c.id DESC", (subject,))
     for it in items:
         it.pop("concept_id", None)
+        it["occlusions"] = parse_json_loose(it.get("occlusions"), [])
     return items
 
 
@@ -68,9 +126,10 @@ def due_cards(subject: str) -> list[dict[str, Any]]:
         (subject, _due_today()))
     for it in items:
         it.pop("concept_id", None)
+        it["occlusions"] = parse_json_loose(it.get("occlusions"), [])
         # 逾期顺延展示：与题目复习一致，逾期久排在前面
         try:
-            overdue = (date.today() - date.fromisoformat(it["due_date"])).days
+            overdue = (local_today() - date.fromisoformat(it["due_date"])).days
         except (ValueError, TypeError):
             overdue = 0
         it["overdue_days"] = max(0, overdue)
@@ -121,18 +180,113 @@ def _norm_dense(text: str) -> str:
     return "".join(str(text or "").split()).casefold()
 
 
+# R2-10：查重索引。旧实现每次 find_duplicate_card 全量拉同学科全部卡在
+# Python 逐行归一化比对（万卡未命中 32 ms），建卡/AI 草稿/Anki 导入逐张
+# 调用 → 批量导入 O(N×M)。改：按学科建「归一化 cue → [id]」内存索引，
+# 一次构建、批量比对 O(1)；索引带库指纹（count/max id），每次查询先
+# 校验指纹，trash 恢复等绕过本模块的写入会被指纹发现并触发重建（应用
+# 内改 cue 的唯一入口 create_card 会显式作废索引，故指纹不含 cue 内容
+# 项）；本模块的 create/delete 则增量维护索引与指纹，避免导入途中重建。
+_DUP_INDEX: dict[str, tuple[tuple[int, int, int], dict[str, list[int]]]] = {}
+
+
+def _dup_fingerprint(subject: str) -> tuple[int, int, int]:
+    # R3 审计 F7：指纹旧口径只有 (count, max id)——回收站恢复一张卡时若
+    # 只改了 cue 内容（行数与最大 id 都不变），指纹纹丝不动，过期索引被
+    # 当作新鲜继续使用，查重会漏检。加入 cue 总长度作为廉价内容信号；
+    # 等长替换仍不可检出，属已知残余风险（见审计报告）。
+    r = row("SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS mx, "
+            "COALESCE(SUM(LENGTH(cue)), 0) AS tl "
+            "FROM cards WHERE subject = ?", (subject,))
+    return (int(r["n"]), int(r["mx"]), int(r["tl"]))
+
+
+def _dup_index(subject: str) -> dict[str, list[int]]:
+    fp = _dup_fingerprint(subject)
+    cached = _DUP_INDEX.get(subject)
+    if cached is not None and cached[0] == fp:
+        return cached[1]
+    index: dict[str, list[int]] = {}
+    for c in rows("SELECT id, cue FROM cards WHERE subject = ? ORDER BY id", (subject,)):
+        k = _norm_cue(c["cue"])
+        if k:
+            index.setdefault(k, []).append(int(c["id"]))
+    _DUP_INDEX[subject] = (fp, index)
+    return index
+
+
+def _dup_index_add(subject: str, card_id: int, cue: str) -> None:
+    cached = _DUP_INDEX.get(subject)
+    if cached is None:
+        return
+    k = _norm_cue(cue)
+    if k:
+        cached[1].setdefault(k, []).append(int(card_id))
+    _DUP_INDEX[subject] = (_dup_fingerprint(subject), cached[1])
+
+
+def _dup_index_remove(subject: str, card_id: int, cue: str) -> None:
+    cached = _DUP_INDEX.get(subject)
+    if cached is None:
+        return
+    k = _norm_cue(cue)
+    ids = cached[1].get(k)
+    if ids and int(card_id) in ids:
+        ids.remove(int(card_id))
+        if not ids:
+            cached[1].pop(k, None)
+    _DUP_INDEX[subject] = (_dup_fingerprint(subject), cached[1])
+
+
+def _dup_index_drop(subject: str) -> None:
+    _DUP_INDEX.pop(subject, None)
+
+
+def validate_occlusions(raw: Any) -> list[dict[str, float]]:
+    """校验图片挖空区域（R2 深化④ phase 1）。
+
+    区域以百分比坐标给出：[{x, y, w, h}]，x/y 为左上角、w/h 为宽高，
+    均须在 0–100 内且 x+w / y+h 不越出画面；最多 20 个。合法返回
+    归一化（两位小数）的列表；非法抛 ValueError（调用方转 400）。
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        raw = parse_json_loose(raw, None)
+    if not isinstance(raw, list):
+        raise ValueError("occlusions 必须为区域数组")
+    if len(raw) > 20:
+        raise ValueError("挖空区域最多 20 个")
+    out: list[dict[str, float]] = []
+    for r in raw:
+        if not isinstance(r, dict):
+            raise ValueError("挖空区域必须为对象 {x, y, w, h}")
+        try:
+            x, y = float(r["x"]), float(r["y"])
+            w, h = float(r["w"]), float(r["h"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("挖空区域 x/y/w/h 必须为数字") from None
+        if not (0 <= x <= 100 and 0 <= y <= 100 and 0 < w <= 100 and 0 < h <= 100
+                and x + w <= 100.01 and y + h <= 100.01):
+            raise ValueError("挖空区域坐标越出画面（百分比 0–100）")
+        out.append({"x": round(x, 2), "y": round(y, 2),
+                    "w": round(w, 2), "h": round(h, 2)})
+    return out
+
+
 def find_duplicate_card(subject: str, cue: str, exclude_id: int | None = None) -> dict[str, Any] | None:
     """C2 先查后写：同学科下 cue 归一化相同的已有卡（含 draft，防草稿重复确认）。
 
     返回重复卡行（含 id/cue/status），无重复返回 None。归一化在应用层做：
-    SQLite NOCASE 排序规则只折叠 ASCII，中文/全角场景必须逐行比对。
+    SQLite NOCASE 排序规则只折叠 ASCII，中文/全角场景必须逐行比对
+    （比对结果经 _dup_index 索引化，见 R2-10）。
     """
     key = _norm_cue(cue)
     if not key:
         return None
-    for c in rows("SELECT id, cue, kind, status FROM cards WHERE subject = ?", (subject,)):
-        if c["id"] != exclude_id and _norm_cue(c["cue"]) == key:
-            return c
+    for dup_id in _dup_index(subject).get(key, []):
+        if dup_id != exclude_id:
+            return row("SELECT id, cue, kind, status FROM cards WHERE id = ?", (dup_id,))
     return None
 
 
@@ -147,7 +301,8 @@ def leaks_answer(cue: str, answer: str) -> bool:
 
 
 def create_card(card_id: int | None, subject: str, concept_id: int, cue: str, answer: str,
-                kind: str = "qa", source: str = "manual", status: str = "active") -> int:
+                kind: str = "qa", source: str = "manual", status: str = "active",
+                image_path: str = "", occlusions: Any = None) -> int:
     """新建（或覆盖同 id 的草稿）为一张启用状态卡片。返回 card id。
 
     C2 语义契约：①先查后写——同学科下 cue 归一化重复（大小写/空白差异视为相同）
@@ -164,30 +319,62 @@ def create_card(card_id: int | None, subject: str, concept_id: int, cue: str, an
         raise ValueError(f"已存在相同正面的卡片 #{dup['id']}（{dup['status']}），请编辑原卡而非重复新建")
     kind = kind if kind in ("qa", "cloze", "note") else "qa"
     s = status if status in ("active", "draft", "disabled") else "active"
+    # R2 深化④：图片挖空字段——路径只存 media/ 相对路径，区域先校验再落库
+    img = str(image_path or "").strip().replace("\\", "/")
+    if img and not img.startswith("media/"):
+        raise ValueError("image_path 必须为 media/ 相对路径")
+    occ_json = json.dumps(validate_occlusions(occlusions), ensure_ascii=False)
+    old_subject = None
+    prev_due = _due_today()
+    if card_id:
+        prev = row("SELECT subject, status, due_date FROM cards WHERE id = ?", (card_id,))
+        if prev is None:
+            # 旧实现对不存在的 id 静默 UPDATE 0 行却返回成功，调用方以为
+            # 已保存（R3 审计 F6）。
+            raise ValueError(f"卡片 #{card_id} 不存在，无法更新")
+        old_subject = prev["subject"]
+        # 只有草稿转正才把到期日重置为今天；编辑已启用卡时旧实现会无声
+        # 把 due_date 拉回今天且不重置 FSRS 状态，排期被打乱（R3 F6）。
+        if prev["status"] != "draft":
+            prev_due = prev["due_date"] or _due_today()
     with DB_LOCK, db() as conn:
         if card_id:
             conn.execute(
                 "UPDATE cards SET subject = ?, concept_id = ?, kind = ?, cue = ?, answer = ?, "
-                "status = ?, source = ?, due_date = ? WHERE id = ?",
-                (subject, int(concept_id or 0), kind, cue, answer, s, source, _due_today(), card_id))
-            return int(card_id)
-        cur = conn.execute(
-            "INSERT INTO cards(subject, concept_id, kind, cue, answer, status, source, created_at, due_date) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (subject, int(concept_id or 0), kind, cue, answer, s, source, now(), _due_today()))
-        return int(cur.lastrowid)
+                "status = ?, source = ?, due_date = ?, image_path = ?, occlusions = ? WHERE id = ?",
+                (subject, int(concept_id or 0), kind, cue, answer, s, source, prev_due,
+                 img, occ_json, card_id))
+            result = int(card_id)
+        else:
+            cur = conn.execute(
+                "INSERT INTO cards(subject, concept_id, kind, cue, answer, status, source, created_at, due_date, "
+                "image_path, occlusions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (subject, int(concept_id or 0), kind, cue, answer, s, source, now(), _due_today(),
+                 img, occ_json))
+            result = int(cur.lastrowid)
+    # R2-10：维护查重索引——新建增量加入；覆盖更新 cue/学科都可能变，
+    # 旧新两边索引一并作废（更新非批量路径，重建成本可接受）。
+    if card_id:
+        if old_subject:
+            _dup_index_drop(old_subject)
+        _dup_index_drop(subject)
+    else:
+        _dup_index_add(subject, result, cue)
+    return result
 
 
 def delete_card(card_id: int) -> bool:
     """D3：删除先入回收站（卡片 + 级联评分日志全量快照），保留期内可原样恢复。"""
     with DB_LOCK, db() as conn:
-        if not conn.execute("SELECT 1 FROM cards WHERE id = ?", (card_id,)).fetchone():
+        existing = conn.execute("SELECT subject, cue FROM cards WHERE id = ?", (card_id,)).fetchone()
+        if not existing:
             return False
         trash.snapshot(conn, "card", card_id, [
             ("cards", "SELECT * FROM cards WHERE id = ?", (card_id,)),
             ("card_reviews", "SELECT * FROM card_reviews WHERE card_id = ?", (card_id,)),
         ])
         conn.execute("DELETE FROM cards WHERE id = ?", (card_id,))  # 评分日志随 FK 级联
+    _dup_index_remove(existing["subject"], card_id, existing["cue"])  # R2-10
     return True
 
 
@@ -322,6 +509,10 @@ def review_card(card_id: int, rating: int) -> dict[str, Any]:
     card = row("SELECT * FROM cards WHERE id = ?", (card_id,))
     if not card:
         raise ValueError("卡片不存在")
+    if card["status"] != "active":
+        # 草稿/停用卡不应被评分推进排期（R3 审计 F8）：旧实现对任何状态
+        # 的卡都写评分日志并改 due_date，草稿卡会被悄悄排进复习流。
+        raise ValueError(f"卡片当前状态为 {card['status']}，不可评分")
     rating = max(1, min(4, int(rating or 2)))
     # 调度统一走 scheduler（与题目复习同一实现，ADR 0007）
     result = schedule_review(
@@ -368,7 +559,12 @@ def review_card(card_id: int, rating: int) -> dict[str, Any]:
             "UPDATE cards SET due_date = ?, interval_days = ?, ease_factor = ?, repetition = ?, "
             "state = ?, stability = ?, difficulty = ?, last_review = ? WHERE id = ?",
             (next_due, result.interval_days, result.ease_factor, result.repetition,
-             fs_state, fs_stability, fs_difficulty, date.today().isoformat(), card_id))
+             fs_state, fs_stability, fs_difficulty, local_today().isoformat(), card_id))
+    try:
+        from gamification import record as gamify_record
+        gamify_record(rating)  # 与题目复习同一游戏化口径（R3 审计 F9）
+    except Exception as exc:
+        LOG.debug("卡片游戏化记录失败（可忽略）: %s", exc)
     # Phase 2：卡片评分实时回写图谱掌握度（双驱动）
     try:
         graph.update_progress(card["subject"], force=True, entry_point="card",

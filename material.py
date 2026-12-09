@@ -22,8 +22,8 @@ def batch_chars(context_tokens: int) -> int:
     """按模型上下文推算单批字符数。
 
     输入预算 = 上下文 × 45%（另一半留给输出、系统提示与安全余量）；
-    中文文本约 1.1 字符/token；批大小夹在 [4k, 24k] 字符。
-    例：8k 上下文 → 4k 字符/批；32k → 15k；128k → 24k（顶格）。
+    中文文本约 1.1 字符/token；批大小夹在 [4k, 12k] 字符。
+    例：8k 上下文 → 4k 字符/批；32k → 12k（顶格）；128k → 12k（顶格）。
     """
     budget_tokens = max(2000, int(int(context_tokens) * 0.45))
     return max(4000, min(12000, int(budget_tokens * 1.1)))
@@ -696,20 +696,36 @@ def save_upload(name: str, stream, content_length: int = 0,
     文件名白名单化防路径穿越，仅接受 md/txt/pdf 扩展。
     """
     from config import APP_DIR
-    if content_length < 0:
-        raise ValueError("请求缺少合法的 Content-Length")
+    if content_length <= 0:
+        # 0 长度旧实现会成功落一个空文件并回 201（R3 审计 F14）。
+        raise ValueError("请求缺少合法的 Content-Length 或文件为空")
     if content_length > max_bytes:
         raise ValueError("文件超过 100MB 上限")
     safe = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fa5.]", "_", str(name).strip())[:80] or "upload.md"
     if not safe.lower().endswith((".md", ".txt", ".pdf")):
         safe += ".md"
-    if ".." in safe or "/" in safe or "\\" in safe:
+    # 消毒正则已把 / 与 \\ 替换为 _（原分隔符以 _ 的面貌留下）。旧实现
+    # 用子串判断 ".." 会误杀 a..b.md 这类合法名；改为只拒绝「点段」：
+    # 位于开头或紧邻 ./_ 的 ".."（如 ../../evil.md 消毒后的 .._.._evil.md）。
+    if re.search(r"(^|[._])\.\.($|[._])", safe) or "/" in safe or "\\" in safe:
         raise ValueError("文件名不合法")
     uploads = APP_DIR / "uploads"
     uploads.mkdir(exist_ok=True)
-    target = uploads / safe
+    # 审计 M4：同名文件不得静默覆盖（已摄取资料会被无提示替换）。以 "xb"
+    # 原子排他创建，冲突时自动追加 _1、_2… 后缀唯一化。
+    stem, dot, ext = safe.rpartition(".")
+    candidate = safe
+    n = 0
+    while True:
+        target = uploads / candidate
+        try:
+            out = open(target, "xb")
+            break
+        except FileExistsError:
+            n += 1
+            candidate = f"{stem}_{n}.{ext}" if dot else f"{safe}_{n}"
     written = 0
-    with open(target, "wb") as out:
+    with out:
         while written < content_length:
             chunk = stream.read(min(64 * 1024, content_length - written))
             if not chunk:

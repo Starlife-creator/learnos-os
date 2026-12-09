@@ -1,0 +1,12 @@
+# 可选依赖（审计 L6）：主路径保持零第三方依赖；以下均为可选增强，
+# 缺失时各模块自动降级。此处给出版本下限，避免新环境装到过旧版本
+# 踩已修复的兼容/安全问题。安装：pip install -r requirements-optional.txt
+cryptography>=42.0      # keystore：keys.enc 加密存储
+pdfminer.six>=20221105  # ocr：文本层 PDF 提取
+pypdfium2>=4.30         # ocr：扫描版 PDF 渲染
+paddleocr>=2.7,<3       # ocr：扫描件文字识别（R2-11：3.x 改 predict() API 与 ocr.py 的 2.x 调用不兼容，探测层亦会判 3.x 不可用）
+Pillow>=10.0            # ocr：图像处理
+numpy>=1.26             # ocr / 训练辅助
+torch>=2.0              # fsrs_bridge：官方 Optimizer 训练路径
+pandas>=2.0,<3          # fsrs_bridge：官方 Optimizer 训练路径（R2-11：3.x 未验证；最坏走 P1-4 纯标准库降级而非报错）
+tqdm>=4.66              # fsrs_bridge：官方 Optimizer 训练路径

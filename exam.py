@@ -11,6 +11,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from db import DB_LOCK, db, now, row, rows
+from config import local_today
 from mastery import level_to_unit
 
 
@@ -127,7 +128,7 @@ def _exam_day(exam_date: str | None) -> date:
             return date.fromisoformat(exam_date[:10])
         except ValueError:
             pass
-    return date.today() + timedelta(days=7)
+    return local_today() + timedelta(days=7)
 
 
 def predict_score(paper_id: int, exam_date: str | None = None) -> dict[str, Any]:
@@ -148,7 +149,7 @@ def predict_score(paper_id: int, exam_date: str | None = None) -> dict[str, Any]
         return {}
     readiness = float(base["readiness"])
     eday = _exam_day(exam_date or paper.get("exam_date") or None)
-    days_ahead = max(0, (eday - date.today()).days)
+    days_ahead = max(0, (eday - local_today()).days)
 
     # 试卷覆盖的 topic 集合 → 取这些题目计算考试日平均可提取率
     topics = {q["topic"] for q in base["questions"] if q["topic"]}

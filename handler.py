@@ -110,7 +110,8 @@ class Handler(MaterialMixin, LearnMixin, OralMixin, ProblemsMixin, ReviewsMixin,
         (r"/api/models/probe", "_handle_models_probe"),
         (r"/api/rag/docs", "_handle_rag_docs"),
         (r"/api/rag/search", "_handle_rag_search"),
-        (r"/api/rag/open", "_handle_rag_open"),
+        # 注：/api/rag/open 已迁至 POST_ROUTES（审计 H3）：它会在用户电脑上
+        # 打开本地文件（副作用），不应挂在无校验的 GET 上。
         (r"/api/trash", "_handle_trash_list"),
         (r"/api/learn/materials", "_handle_learn_materials"),
         (r"/api/learn/materials/(\d+)/content", "_handle_learn_content"),
@@ -152,6 +153,7 @@ class Handler(MaterialMixin, LearnMixin, OralMixin, ProblemsMixin, ReviewsMixin,
         (r"/api/ai/concept-explanation", "_handle_concept_explanation", True),
         (r"/api/ai/context/estimate", "_handle_context_estimate", True),
         (r"/api/rag/ingest", "_handle_rag_ingest", True),
+        (r"/api/rag/open", "_handle_rag_open", True),
         (r"/api/rag/doc/(\d+)/restore", "_handle_rag_restore", False),
         (r"/api/exam/papers/(\d+)/questions", "_handle_exam_add_questions", True),
         (r"/api/exam/papers", "_handle_exam_create", True),
@@ -161,6 +163,7 @@ class Handler(MaterialMixin, LearnMixin, OralMixin, ProblemsMixin, ReviewsMixin,
         (r"/api/ocr/extract", "_handle_ocr_extract", True),
         (r"/api/import", "_handle_import", True),
         (r"/api/import/restore", "_handle_backup_restore", True),
+        (r"/api/import/merge", "_handle_backup_merge", True),
         (r"/api/export/challenge", "_handle_export_challenge", False),
         (r"/api/export/seed", "_handle_export_seed", True),
         (r"/api/settings/test", "_handle_settings_test", True),
@@ -206,6 +209,14 @@ class Handler(MaterialMixin, LearnMixin, OralMixin, ProblemsMixin, ReviewsMixin,
             "default-src 'self'; img-src 'self' data: blob:; "
             "style-src 'self' 'unsafe-inline'; script-src 'self'; "
             "script-src-attr 'unsafe-inline'; connect-src 'self'",
+        )
+        # R2 深化（CSP 收紧第一步）：目标态 script-src-attr 'none' 先以
+        # Report-Only 并行下发——只在浏览器控制台报告、不拦截，先攒真实
+        # 违规面。内联事件属性的分批迁移清单见 docs/csp-migration.md；
+        # 全部迁移完成后把 'none' 并入上方正式头并撤下本头。
+        self.send_header(
+            "Content-Security-Policy-Report-Only",
+            "script-src-attr 'none'",
         )
         # C3：禁 MIME 嗅探（media 对未知扩展回退 octet-stream，纵深防御）
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -286,7 +297,19 @@ class Handler(MaterialMixin, LearnMixin, OralMixin, ProblemsMixin, ReviewsMixin,
     # 的总时长预算兜底，超时按 ValueError 400 处理并断开。
     _BODY_READ_BUDGET = 30.0
 
+    # 分级请求体上限（字节）：见 do_POST needs_data 分支的注释
+    _BODY_LIMITS = {
+        "/api/material/analyze": 8_000_000,
+        "/api/import": 32_000_000,
+        "/api/import/restore": 200_000_000,
+        "/api/import/merge": 200_000_000,
+    }
+
     def read_json(self, max_bytes: int = 1_000_000) -> dict[str, Any]:
+        if self.headers.get("Transfer-Encoding"):
+            # 分块传输没有 Content-Length，下面的长度逻辑会把请求体当成
+            # 空体静默吞掉（data={}），必须显式拒绝让客户端改用定长发送。
+            raise ValueError("不支持 Transfer-Encoding 分块传输，请使用 Content-Length")
         length = int(self.headers.get("Content-Length", "0"))
         if length < 0:
             raise ValueError("无效的 Content-Length")  # 负数会使 read(-1) 阻塞到对端关闭
@@ -335,6 +358,18 @@ class Handler(MaterialMixin, LearnMixin, OralMixin, ProblemsMixin, ReviewsMixin,
         path = urlparse(self.path).path
         self.subject = self._subject_from_qs()
         try:
+            # 审计 H2：暴露模式下读接口与 /media 同样要求 Bearer 令牌——
+            # 此前仅写操作校验，局域网任何人可读走全部学习数据与照片。
+            # /api/health 只回版本号，豁免；静态资源不含数据，照常开放
+            # （前端需先加载页面才能让用户输入令牌）。
+            if (
+                auth.is_exposed()
+                and path != "/api/health"
+                and (path.startswith("/api/") or path.startswith("/media/"))
+                and not auth.bearer_ok(self.headers.get("Authorization", ""))
+            ):
+                self.json_response({"error": "暴露模式下读接口需要有效的 Bearer 令牌"}, 401)
+                return
             for pattern, method in Handler.GET_ROUTES:
                 match = re.fullmatch(pattern, path)
                 if not match:
@@ -586,7 +621,7 @@ class Handler(MaterialMixin, LearnMixin, OralMixin, ProblemsMixin, ReviewsMixin,
     def _handle_fsrs_train(self) -> None:
         """P0：后台训练个性化 FSRS 参数（POST 立即返回，状态走 /api/fsrs/status）。"""
         reviews = rows("""
-            SELECT problem_id AS cid, result AS rating, created_at AS ts
+            SELECT problem_id AS cid, result AS rating, COALESCE(completed_at, created_at) AS ts
             FROM reviews WHERE completed = 1 AND result BETWEEN 1 AND 4
             ORDER BY id
         """)
@@ -611,6 +646,11 @@ class Handler(MaterialMixin, LearnMixin, OralMixin, ProblemsMixin, ReviewsMixin,
                 self.subject = self._subject_from_qs()
                 self._handle_material_upload()
                 return
+            # Anki .apkg 同样是二进制流（zip），在 JSON 解析前处理
+            if path == "/api/import/anki":
+                self.subject = self._subject_from_qs()
+                self._handle_anki_import()
+                return
             self.subject = self._subject_from_qs()
             for pattern, method, needs_data in Handler.POST_ROUTES:
                 match = re.fullmatch(pattern, path)
@@ -618,11 +658,15 @@ class Handler(MaterialMixin, LearnMixin, OralMixin, ProblemsMixin, ReviewsMixin,
                     continue
                 args = tuple(int(g) for g in match.groups())
                 if needs_data:
-                    # 资料导入直传文本可到 8MB（与拍照上传一致），其余接口维持 1MB
-                    limit = 8_000_000 if path == "/api/material/analyze" else 1_000_000
+                    # 按接口分级限额：资料导入直传文本可到 8MB（与拍照上传一致）；
+                    # 备份还原/合并的请求体是整份备份 JSON（含 rag_chunks 全文），
+                    # 真实题库轻松超过 1MB，旧上限下还原功能对真实数据不可用；
+                    # /api/import 是整科快照，同样放宽。其余接口维持 1MB。
+                    limit = self._BODY_LIMITS.get(path, 1_000_000)
                     data = self.read_json(max_bytes=limit)
-                    if isinstance(data, dict) and data.get("subject"):
-                        self.subject = self._valid_subject(str(data["subject"]))
+                    _subj = data.get("subject") if isinstance(data, dict) else None
+                    if _subj:
+                        self.subject = self._valid_subject(str(_subj))
                     getattr(self, method)(*args, data)
                 else:
                     # 无请求体路由（如 /api/export/challenge）：不读 JSON，避免空体崩溃
@@ -899,11 +943,15 @@ class Handler(MaterialMixin, LearnMixin, OralMixin, ProblemsMixin, ReviewsMixin,
         # 配置单一真相源（§16.3）：白名单与 coercion 全部来自 config.SETTINGS_SCHEMA，
         # 不再手写 allowed 集合，避免两处定义漂移。
         values = []
+        rejected: list[dict[str, str]] = []
         for key in SETTINGS_SCHEMA:
             if key in data:
                 try:
                     value = coerce_setting(key, data[key], valid_subject_fn=self._valid_subject)
-                except ValueError:
+                except ValueError as exc:
+                    # 审计 M5：非法值不得静默吞掉后仍报成功——收集被拒字段，
+                    # 在响应中回传，前端据此提示用户哪些设置未生效。
+                    rejected.append({"key": key, "reason": str(exc)})
                     continue
                 values.append((key, value))
         save_settings(values)
@@ -918,7 +966,11 @@ class Handler(MaterialMixin, LearnMixin, OralMixin, ProblemsMixin, ReviewsMixin,
             if key and key != "••••••••":
                 save_key(key, master_password)
         invalidate_settings_cache()
-        self.json_response({"ok": True, "has_api_key": bool(display_settings().get("has_api_key"))})
+        self.json_response({
+            "ok": True,
+            "has_api_key": bool(display_settings().get("has_api_key")),
+            "rejected": rejected,
+        })
 
     def do_DELETE(self) -> None:
         if not self._write_auth_ok():

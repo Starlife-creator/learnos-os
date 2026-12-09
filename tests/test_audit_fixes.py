@@ -1,0 +1,303 @@
+"""审计修复回归测试（P2-2 等批次）：M3 训练竞态、M5 设置被拒字段回传、
+M4 上传同名唯一化、M6 还原全行键并集。"""
+import io
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import config
+import db
+import fsrs_bridge
+import handler as handler_mod
+from handler import Handler
+
+_TEST_TMP_DIR = Path(__file__).resolve().parent / ".tmp"
+_TEST_TMP_DIR.mkdir(exist_ok=True)
+
+
+class TestTrainRace(unittest.TestCase):
+    """M3：并发 train_async 只允许一个成功启动，其余返回 False。"""
+
+    def setUp(self):
+        self._orig_train = fsrs_bridge.train_parameters
+
+        def slow_train(reviews):
+            time.sleep(0.4)
+            return True, {"sample_count": len(reviews)}
+
+        fsrs_bridge.train_parameters = slow_train
+        with fsrs_bridge._TRAIN_LOCK:
+            fsrs_bridge._TRAIN_STATE.update({"running": False, "result": None, "error": None})
+
+    def tearDown(self):
+        fsrs_bridge.train_parameters = self._orig_train
+        # 等后台线程收尾，避免污染其他用例
+        for _ in range(50):
+            if not fsrs_bridge._TRAIN_STATE["running"]:
+                break
+            time.sleep(0.1)
+
+    def test_concurrent_train_async_single_start(self):
+        results: list[bool] = []
+        barrier = threading.Barrier(8)
+
+        def call():
+            barrier.wait()
+            results.append(fsrs_bridge.train_async([(1, 3, "2026-01-01T00:00:00")]))
+
+        threads = [threading.Thread(target=call) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(results.count(True), 1)
+        self.assertEqual(results.count(False), 7)
+
+
+class TestSettingsRejected(unittest.TestCase):
+    """M5：设置更新中被拒字段必须出现在响应 rejected 中，不得假报全成功。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory(prefix="settings_", dir=_TEST_TMP_DIR)
+        cls._orig_db = config.DB_PATH
+        config.DB_PATH = Path(cls._tmp.name) / "settings_test.db"
+        db.DB_PATH = config.DB_PATH
+        db.init_db()
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls._tmp.cleanup()
+        db.DB_PATH = cls._orig_db
+        config.DB_PATH = cls._orig_db
+
+    def test_rejected_field_reported(self):
+        orig = handler_mod.coerce_setting
+
+        def raising(key, raw, valid_subject_fn=None):
+            if key == "model":
+                raise ValueError("模型名不合法")
+            return orig(key, raw, valid_subject_fn=valid_subject_fn)
+
+        handler_mod.coerce_setting = raising
+        try:
+            conn = HTTPConnection("127.0.0.1", self.port, timeout=5)
+            body = json.dumps({"model": "x", "temperature": "0.5"})
+            conn.request("PUT", "/api/settings", body,
+                         {"Content-Type": "application/json",
+                          "X-Requested-With": "LearnOS"})
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+        finally:
+            handler_mod.coerce_setting = orig
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(data["ok"])
+        rejected_keys = [r["key"] for r in data.get("rejected", [])]
+        self.assertEqual(rejected_keys, ["model"])
+        # 合法字段照常落库
+        self.assertEqual(db.settings_dict().get("temperature"), "0.5")
+
+
+class TestUploadUniquify(unittest.TestCase):
+    """M4：同名上传不得覆盖既有文件，自动唯一化并保留两份内容。"""
+
+    def test_same_name_uploads_kept(self):
+        import material
+        from config import APP_DIR
+
+        created: list[Path] = []
+        try:
+            p1 = material.save_upload("audit_m4_dup.md", io.BytesIO(b"first"), 5)
+            p2 = material.save_upload("audit_m4_dup.md", io.BytesIO(b"second"), 6)
+            created = [APP_DIR / p1, APP_DIR / p2]
+            self.assertNotEqual(p1, p2)
+            self.assertEqual((APP_DIR / p1).read_bytes(), b"first")
+            self.assertEqual((APP_DIR / p2).read_bytes(), b"second")
+        finally:
+            for p in created:
+                p.unlink(missing_ok=True)
+
+
+class TestRestoreUnionCols(unittest.TestCase):
+    """M6：还原时列集合取全行并集；异构行的独有列不得被静默丢弃，
+    结构不存在的列要出现在 dropped_columns 中。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory(prefix="restore_", dir=_TEST_TMP_DIR)
+        cls._orig_db = config.DB_PATH
+        config.DB_PATH = Path(cls._tmp.name) / "restore_test.db"
+        db.DB_PATH = config.DB_PATH
+        db.init_db()
+
+    @classmethod
+    def tearDownClass(cls):
+        db.close_all_connections()
+        cls._tmp.cleanup()
+        db.DB_PATH = cls._orig_db
+        config.DB_PATH = cls._orig_db
+
+    def test_heterogeneous_rows_keep_columns(self):
+        import backup
+
+        payload = {
+            "version": 1,
+            "tables": {
+                "subjects": [
+                    # 首行缺 builtin；次行带 builtin 与结构外列 ghost
+                    {"id": "subj_a", "title": "A", "created_at": "2026-01-01"},
+                    {"id": "subj_b", "title": "B", "created_at": "2026-01-01",
+                     "builtin": 1, "ghost": "x"},
+                ]
+            },
+        }
+        result = backup.restore_backup(json.dumps(payload))
+        self.assertEqual(result["dropped_columns"].get("subjects"), ["ghost"])
+        with db.db() as conn:
+            row = conn.execute(
+                "SELECT builtin FROM subjects WHERE id = 'subj_b'").fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["builtin"], 1)
+
+
+class TestEmbedSsrf(unittest.TestCase):
+    """L1：embed() 必须先过 _check_ai_target，私网目标在未允许本地端点时拒绝。"""
+
+    def test_embed_private_target_rejected(self):
+        import ai_client
+
+        orig = ai_client.get_cached_settings
+        ai_client.get_cached_settings = lambda: {
+            "embedding_model": "m", "model": "m",
+            "api_base": "http://169.254.169.254/v1",
+            "api_key": "k", "allow_local_ai": "0",
+        }
+        try:
+            with self.assertRaises(ValueError):
+                ai_client.embed(["hello"])
+        finally:
+            ai_client.get_cached_settings = orig
+
+
+@unittest.skipUnless(__import__("keystore").crypto_available(),
+                     "cryptography 未安装，跳过")
+class TestPbkdf2Upgrade(unittest.TestCase):
+    """L7：新存 600k 迭代；旧 310k 文件可解密且解锁后自动升级重存。"""
+
+    def setUp(self):
+        import keystore
+
+        self.ks = keystore
+        self._tmp = tempfile.TemporaryDirectory(prefix="ks_", dir=_TEST_TMP_DIR)
+        self._orig_file = keystore.KEY_FILE
+        keystore.KEY_FILE = Path(self._tmp.name) / "keys.enc"
+
+    def tearDown(self):
+        self.ks.KEY_FILE = self._orig_file
+        self._tmp.cleanup()
+
+    def test_new_save_uses_600k(self):
+        self.assertTrue(self.ks.save_key("sk-secret", "pw"))
+        blob = json.loads(self.ks.KEY_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(blob["iter"], 600_000)
+        self.assertEqual(self.ks.load_key("pw"), "sk-secret")
+        self.assertIsNone(self.ks.load_key("wrong"))
+
+    def test_legacy_310k_upgraded_on_unlock(self):
+        import base64
+        import secrets as _secrets
+
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+        salt = _secrets.token_bytes(16)
+        kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32,
+                         salt=salt, iterations=310_000)
+        key = kdf.derive(b"pw")
+        iv = _secrets.token_bytes(12)
+        enc = Cipher(algorithms.AES(key), modes.GCM(iv)).encryptor()
+        ct = enc.update(b"sk-legacy") + enc.finalize()
+        b64 = lambda b: base64.b64encode(b).decode("ascii")
+        self.ks.KEY_FILE.write_text(json.dumps({
+            "v": 1, "salt": b64(salt), "iv": b64(iv),
+            "tag": b64(enc.tag), "ct": b64(ct),
+        }), encoding="utf-8")
+        self.assertEqual(self.ks.load_key("pw"), "sk-legacy")
+        blob = json.loads(self.ks.KEY_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(blob["iter"], 600_000)
+        self.assertEqual(self.ks.load_key("pw"), "sk-legacy")
+
+
+class TestPinnedEgress(unittest.TestCase):
+    """L2：出站解析+校验+连接收成一步，连接只落到已校验 IP。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory(prefix="pinned_", dir=_TEST_TMP_DIR)
+        cls._orig_db = config.DB_PATH
+        config.DB_PATH = Path(cls._tmp.name) / "pinned_test.db"
+        db.DB_PATH = config.DB_PATH
+        db.init_db()
+
+        from http.server import BaseHTTPRequestHandler
+
+        class Echo(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.dumps({"echo": True}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Echo)
+        cls.port = cls.server.server_address[1]
+        cls.thread = Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls._tmp.cleanup()
+        db.DB_PATH = cls._orig_db
+        config.DB_PATH = cls._orig_db
+
+    def test_ip_literal_pinned_to_itself(self):
+        import ai_client
+
+        self.assertEqual(
+            ai_client._resolve_pinned_ips("http://127.0.0.1:9/x"), ["127.0.0.1"])
+
+    def test_post_json_over_hostname_pinned(self):
+        import ai_client
+
+        # 经 localhost 主机名走 getaddrinfo 钉 IP 路径，端到端可用
+        data = ai_client._post_json(
+            f"http://localhost:{self.port}/v1/chat/completions",
+            b"{}", {"Content-Type": "application/json"}, timeout=10)
+        self.assertEqual(data, {"echo": True})
+
+
+if __name__ == "__main__":
+    unittest.main()

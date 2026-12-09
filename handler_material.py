@@ -207,7 +207,11 @@ class MaterialMixin:
             self.json_response({"items": [], "error": "缺少查询词"}, 400)
             return
         import rag
-        k = min(10, max(1, int(qs.get("k", ["5"])[0] or 5)))
+        try:
+            k = min(10, max(1, int(qs.get("k", ["5"])[0] or 5)))
+        except ValueError:
+            self.json_response({"items": [], "error": "参数 k 不合法"}, 400)
+            return
         items = rag.search(q, k)
         docs = {d["id"]: d for d in rag.list_docs()}
         for item in items:
@@ -217,11 +221,14 @@ class MaterialMixin:
             item["total_chunks"] = doc["chunk_count"] if doc else 0
         self.json_response({"items": items})
 
-    def _handle_rag_open(self) -> None:
-        """B3：溯源跳转——打开已摄取文档的本地文件（仅限登记路径）。"""
+    def _handle_rag_open(self, data: dict[str, Any]) -> None:
+        """B3：溯源跳转——打开已摄取文档的本地文件（仅限登记路径）。
+
+        审计 H3：该端点有本机副作用（在用户电脑上打开文件），已由 GET
+        迁至 POST（走 do_POST 的 _write_auth_ok 闸门），path 走请求体。
+        """
         import rag
-        qs = parse_qs(urlparse(self.path).query)
-        path = qs.get("path", [""])[0]
+        path = str(data.get("path", ""))
         fp = rag._safe_relative(path)
         if not fp or str(fp) not in rag.registered_paths() or not fp.is_file():
             self.json_response({"error": "路径未登记或不存在"}, 400)
@@ -245,7 +252,7 @@ class MaterialMixin:
         data = graph.load_graph(subject)
         # 附加绑定题数（looms_in）与实际掌握度：按学科过滤在 graph.progress_maps 内处理
         bound_map, mastery_map = graph.progress_maps(subject)
-        for node in data["nodes"]:
+        for node in data.get("nodes", []):
             nid = int(node["id"])
             node["looms_in"] = bound_map.get(nid, 0)
             node["mastery_est"] = round(mastery_map.get(nid, 0.0), 3)

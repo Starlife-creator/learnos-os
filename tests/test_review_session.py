@@ -18,7 +18,7 @@ import review_session
 
 _TMP = Path(__file__).resolve().parent / ".tmp"
 _TMP.mkdir(exist_ok=True)
-TODAY = date.today()
+TODAY = config.local_today()  # R2-8：与生产代码同一业务日期入口
 
 
 def _date(days: int) -> str:

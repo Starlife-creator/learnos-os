@@ -527,6 +527,18 @@ class TestEndpoints(unittest.TestCase):
         self.assertIn("imported", result)
         self.assertIn("backup", result)
 
+    def test_csp_headers_present(self):
+        """R2 深化：正式 CSP 与 Report-Only 目标态头必须同时下发。"""
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/", headers={"X-Requested-With": "LearnOS"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        enforced = resp.getheader("Content-Security-Policy", "")
+        report_only = resp.getheader("Content-Security-Policy-Report-Only", "")
+        self.assertIn("script-src 'self'", enforced)
+        self.assertEqual(report_only, "script-src-attr 'none'")
+
     def _raw_get(self, path, accept=None):
         conn = HTTPConnection("127.0.0.1", self.port, timeout=5)
         headers = {"X-Requested-With": "LearnOS"}

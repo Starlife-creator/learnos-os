@@ -72,6 +72,55 @@ class TestCards(unittest.TestCase):
         # 答案过短（<4 字符）不判泄题
         self.assertFalse(cards.leaks_answer("力的单位是什么？答案是牛顿", "牛顿"))
 
+    def test_dup_index_consistency_across_create_and_delete(self):
+        """R2-10：查重索引在增删后必须与全量扫描语义一致。
+
+        覆盖：新建后立即查得到（增量维护）、删除后查不到、绕过
+        cards 模块的裸 SQL 写入会被指纹发现并触发索引重建。
+        """
+        import db as _db
+
+        cid = self._create(cue="索引一致性 cue", answer="答案")
+        dup = cards.find_duplicate_card("math", "索引一致性  CUE")
+        self.assertIsNotNone(dup)
+        self.assertEqual(dup["id"], cid)
+        self.assertIsNone(cards.find_duplicate_card("math", "索引一致性 cue", exclude_id=cid))
+        # 删除后索引同步失效
+        self.assertTrue(cards.delete_card(cid))
+        self.assertIsNone(cards.find_duplicate_card("math", "索引一致性 cue"))
+        # 裸 SQL 插入（模拟 trash 恢复等绕过路径）：指纹变化触发重建
+        with _db.DB_LOCK, _db.db() as conn:
+            conn.execute(
+                "INSERT INTO cards(subject, concept_id, kind, cue, answer, status, source, created_at, due_date) "
+                "VALUES ('math', ?, 'qa', '裸写 cue', '答', 'active', 'manual', '2026-01-01', '')",
+                (self.concept_id,))
+        dup2 = cards.find_duplicate_card("math", "裸写 CUE")
+        self.assertIsNotNone(dup2)
+
+    def test_occlusion_validation_and_roundtrip(self):
+        """R2 深化④：挖空区域校验 + 建卡/队列回读一致。"""
+        ok = cards.validate_occlusions([{"x": 10, "y": 20, "w": 30.5, "h": 40}])
+        self.assertEqual(ok, [{"x": 10.0, "y": 20.0, "w": 30.5, "h": 40.0}])
+        self.assertEqual(cards.validate_occlusions(None), [])
+        for bad in ([{"x": 90, "y": 0, "w": 20, "h": 10}],      # x+w 越界
+                    [{"x": -1, "y": 0, "w": 10, "h": 10}],       # 负坐标
+                    [{"x": 0, "y": 0, "w": 0, "h": 10}],         # 零宽
+                    [{"x": "a", "y": 0, "w": 10, "h": 10}],      # 非数字
+                    [{"x": 0, "y": 0}]):                          # 缺字段
+            with self.assertRaises(ValueError, msg=str(bad)):
+                cards.validate_occlusions(bad)
+        cid = cards.create_card(
+            None, "math", self.concept_id, "挖空卡 cue", "答案", "qa", "manual",
+            "active", image_path="media/diagram.png",
+            occlusions=[{"x": 5, "y": 5, "w": 25, "h": 25}])
+        due = [c for c in cards.due_cards("math") if c["id"] == cid]
+        self.assertEqual(len(due), 1)
+        self.assertEqual(due[0]["image_path"], "media/diagram.png")
+        self.assertEqual(due[0]["occlusions"], [{"x": 5.0, "y": 5.0, "w": 25.0, "h": 25.0}])
+        with self.assertRaises(ValueError):
+            cards.create_card(None, "math", self.concept_id, "坏路径卡", "答",
+                              "qa", "manual", "active", image_path="/etc/passwd")
+
     def test_create_card_duplicate_cue_blocked(self):
         """C2：cue 仅大小写/空白差异的卡被拦截（应用层归一化，Unicode casefold）。"""
         a = self._create(cue="  唯一判重 Cue  ", answer="答案一")
@@ -244,10 +293,14 @@ class TestCards(unittest.TestCase):
         cards.review_card(cid, rating=4)
         state = cards.row("SELECT repetition, interval_days FROM cards WHERE id = ?", (cid,))
         self.assertGreaterEqual(state["repetition"], 2)
+        prev_interval = state["interval_days"]
         cards.review_card(cid, rating=1)
         state = cards.row("SELECT repetition, interval_days FROM cards WHERE id = ?", (cid,))
         self.assertEqual(state["repetition"], 0)
-        self.assertEqual(state["interval_days"], 1)
+        # R2-1 语义：无 relearning steps，Again 不回「次日重学」，而是按
+        # FSRS 遗忘后稳定度给出显著缩短的间隔（仍 ≥1 天且小于遗忘前）。
+        self.assertGreaterEqual(state["interval_days"], 1)
+        self.assertLess(state["interval_days"], prev_interval)
 
     def test_delete_cascades(self):
         cid = self._create(cue="待删卡")

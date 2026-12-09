@@ -103,7 +103,12 @@ def audit(action: str, ok: bool = True, ip: str = "", detail: str = "") -> None:
     写失败仅降级日志，不阻塞请求主路径（audit 是留痕不是关卡）。
     """
     try:
-        line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')}|{ip}|{action}|{'ok' if ok else 'fail'}|{detail}\n"
+        # detail/ip/action 里若混入换行或分隔符，一条审计可被伪造成多条
+        # （日志注入，R3 审计 F13）——落盘前统一压平。
+        def _flat(v: str) -> str:
+            return str(v).replace("\r", " ").replace("\n", " ").replace("|", "/")
+        line = (f"{time.strftime('%Y-%m-%dT%H:%M:%S')}|{_flat(ip)}|{_flat(action)}|"
+                f"{'ok' if ok else 'fail'}|{_flat(detail)}\n")
         _AUDIT_PATH.parent.mkdir(parents=True, exist_ok=True)
         with _AUDIT_LOCK:
             with open(_AUDIT_PATH, "a", encoding="utf-8") as f:

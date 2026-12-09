@@ -181,6 +181,31 @@ class ProblemsMixin:
         auth.audit("import", ip=self._client_ip(), detail=f"n={result['imported']}")  # R5 审计
         self.json_response({"ok": True, "imported": result["imported"], "backup": result["backup"]})
 
+    def _handle_anki_import(self) -> None:
+        """Anki .apkg 导入（审计 P1-3）：原始字节流 → anki_import.import_apkg。
+
+        由 do_POST 在 JSON 解析前分发（走 _write_auth_ok 闸门）。
+        ?subject= 指定目标学科（缺省经 _subject_from_qs 回退）。
+        """
+        import anki_import
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 100 * 1024 * 1024:
+            self.json_response({"error": "文件为空或超过 100MB 上限"}, 400)
+            return
+        data = self.rfile.read(length)
+        try:
+            stats = anki_import.import_apkg(data, self.subject)
+        except ValueError as exc:
+            self.json_response({"error": str(exc)}, 400)
+            return
+        auth.audit("import_anki", ip=self._client_ip(),
+                   detail=f"n={stats['imported']}")  # R5 审计
+        self.json_response({"ok": True, **stats})
+
     def _handle_hint(self, problem_id: int, data: dict[str, Any]) -> None:
         level = max(1, min(4, int(data.get("level", 1))))
         lang = "en" if str(data.get("lang", "zh")).lower().startswith("en") else "zh"
@@ -457,14 +482,17 @@ class ProblemsMixin:
 
     @staticmethod
     def _media_file(rel: str) -> Path | None:
-        """校验 media/ 相对路径并返回工作区内文件路径（防目录穿越）。"""
+        """校验 media/ 相对路径并返回工作区内文件路径（防目录穿越）。
+
+        R2-9：围栏逻辑收敛到 config.safe_join——剥掉 media/ 前缀后以
+        media 目录为根做拼接+围栏+文件存在校验；前缀要求与反斜杠
+        归一化是本调用点特有约束，留在本地预处理。
+        """
         rel = str(rel or "").strip().replace("\\", "/")
         if not rel.startswith("media/"):
             return None
-        fp = (_media_dir().parent / rel).resolve()
-        if _media_dir().resolve() not in fp.parents and fp.parent != _media_dir().resolve():
-            return None
-        return fp if fp.is_file() else None
+        return _config.safe_join(rel[len("media/"):], root=_media_dir(),
+                                 require_file=True, log_label="media 路径")
 
     def _handle_export(self) -> None:
         """只读导出。?format=json|anki-csv|ics|csv|md（默认 json）。需导出令牌（§16.6）。"""
@@ -520,6 +548,26 @@ class ProblemsMixin:
             import backup as backup_mod
             result = backup_mod.restore_backup(raw)
             auth.audit("restore", ip=self._client_ip(), detail="full")  # R5 审计：整库重建
+            self.json_response({"ok": True, **result})
+        except ValueError as exc:
+            self.json_response({"error": str(exc)}, 400)
+
+    def _handle_backup_merge(self, data) -> None:
+        """增量合并（审计 P2-1）：把另一设备导出的备份合进本机（不清空）。
+
+        鉴权与还原同级（导出令牌）：批量写入整表数据，风险不低于还原。
+        """
+        if not self._guard_export_token():
+            return
+        raw = data.get("backup") if isinstance(data, dict) else None
+        if not isinstance(raw, str) or not raw.strip():
+            self.json_response({"error": "缺少 backup 字段"}, 400)
+            return
+        try:
+            import backup as backup_mod
+            result = backup_mod.merge_backup(raw)
+            auth.audit("merge", ip=self._client_ip(),
+                       detail=f"tables={len(result['merged'])}")  # R5 审计
             self.json_response({"ok": True, **result})
         except ValueError as exc:
             self.json_response({"error": str(exc)}, 400)

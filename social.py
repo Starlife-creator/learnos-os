@@ -12,13 +12,14 @@ from datetime import date, timedelta
 from typing import Any
 
 from db import DB_LOCK, db, now, row, rows
+from config import local_today
 
 
 def add_checkin(subject: str, minutes: int, note: str = "", check_date: str | None = None) -> int:
     """新增一条打卡；check_date 缺省为今天。minutes 钳制到 [0, 1440]。"""
-    day = (check_date or date.today().isoformat()).strip()
+    day = (check_date or local_today().isoformat()).strip()
     if not day:
-        day = date.today().isoformat()
+        day = local_today().isoformat()
     minutes = max(0, min(1440, int(minutes or 0)))
     note = (note or "").strip()[:280]
     subj = (subject or "").strip()[:40]
@@ -63,7 +64,7 @@ def streak(subject: str | None = None) -> int:
     dates = _dates_set(subject)
     if not dates:
         return 0
-    today = date.today()
+    today = local_today()
     # 若今天已打卡，从今天起数；否则从昨天起数（今天尚未打卡不中断连续）。
     start = today if today.isoformat() in dates else today - timedelta(days=1)
     count = 0
@@ -104,7 +105,7 @@ def export_social(subject: str | None = None) -> dict[str, Any]:
     # ADR 0013：分享包是「总览」口径 → 全部可复习项（题目 + 卡片）。
     due = row(
         f"SELECT COUNT(*) AS c FROM review_items {where} AND due_date <= ?",
-        (*params, date.today().isoformat()),
+        (*params, local_today().isoformat()),
     ) or {"c": 0}
     return {
         "schema": "learnos-social-share/1",

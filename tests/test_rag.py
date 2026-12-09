@@ -96,6 +96,32 @@ class TestRag(unittest.TestCase):
         status, r = self.request("/api/rag/search?q=" + quote("惯性参考系"))
         self.assertIn("牛顿", r["items"][0]["content"])
 
+    def test_fts_search_chinese_terms(self):
+        """R2-6 回归：纯中文查询必须能走 FTS5 命中（旧实现单字 token 被
+        len>=2 过滤，_fts_search 对纯中文恒返回空集、FTS 实际失效）。"""
+        import rag
+
+        fp = self._write_note("电磁笔记.md", (
+            "# 法拉第电磁感应\n磁通量变化产生感应电动势，方向由楞次定律判断。\n\n"
+            "# 牛顿定律\n力是改变物体运动状态的原因。\n"
+        ))
+        status, r = self.request("/api/rag/ingest", "POST", {"path": str(fp)})
+        self.assertEqual(status, 200)
+        try:
+            hits = rag._fts_search("电磁感应")
+            self.assertTrue(hits, "中文短语查询应经 FTS 命中")
+            self.assertIn("法拉第", hits[0]["content"])
+            # <3 字的中文查询 FTS(trigram) 命中不了，由 BM25 逐字兜底，
+            # 合并入口必须仍有结果（旧实现是两条路都断）
+            self.assertTrue(rag.search("磁"))
+            # 词项构造：中文串成短语、拉丁词小写、停用词剔除
+            self.assertEqual(rag._fts_terms("量子 mechanics of"), ['"量子"', '"mechanics"'])
+            self.assertEqual(rag._fts_terms("磁"), ['"磁"'])
+        finally:
+            # 本类用例共享同一库：清掉本文档，避免污染其他检索断言
+            for d in db.rows("SELECT id FROM rag_docs WHERE source_path = ?", (str(fp),)):
+                rag.delete_doc(d["id"])
+
     def test_ingest_gbk_fallback(self):
         fp = self._write_note("gbk笔记.txt", "动量守恒定律：系统合外力为零时动量守恒。")
         fp.write_bytes(fp.read_bytes().decode("utf-8").encode("gbk"))
@@ -116,8 +142,17 @@ class TestRag(unittest.TestCase):
         self.assertEqual(status, 400)
 
     def test_rag_open_requires_registered_path(self):
-        status, r = self.request_error("/api/rag/open?path=" + quote("materials/未登记.md"))
+        # 审计 H3 后该端点只允许 POST（有本机副作用）；未登记路径 → 400
+        status, r = self.request_error(
+            "/api/rag/open", "POST", {"path": "materials/未登记.md"})
         self.assertEqual(status, 400)
+        # GET 不再可达（落入静态处理 404，响应是 HTML 故不用 request_error）
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/rag/open?path=" + quote("materials/未登记.md"),
+            headers={"X-Requested-With": "LearnOS"})
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req, timeout=8)
+        self.assertEqual(ctx.exception.code, 404)
 
     def test_docs_list_and_delete(self):
         self._write_note("临时文档.md", "热力学第一定律：内能变化等于热量与做功之和。")

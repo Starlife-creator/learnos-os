@@ -180,5 +180,23 @@ class TestOcr(unittest.TestCase):
                 sys.modules.pop(m, None)
 
 
+class TestPaddleVersionGate(unittest.TestCase):
+    """R2-11：PaddleOCR 3.x 与 ocr.py 的 2.x API 不兼容，探测必须判不可用，
+    不能只看 import 成功（否则首次真实调用才抛错）。"""
+
+    def tearDown(self):
+        sys.modules.pop("paddleocr", None)
+
+    def test_paddle3_probe_unavailable(self):
+        _install_fake("paddleocr", __version__="3.8.0", PaddleOCR=object)
+        self.assertFalse(ocr.probe()["paddleocr"])
+        self.assertFalse(ocr._paddle_api_compatible())
+
+    def test_paddle2_probe_available(self):
+        _install_fake("paddleocr", __version__="2.8.1", PaddleOCR=object)
+        self.assertTrue(ocr.probe()["paddleocr"])
+        self.assertTrue(ocr._paddle_api_compatible())
+
+
 if __name__ == "__main__":
     unittest.main()

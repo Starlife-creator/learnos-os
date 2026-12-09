@@ -17,7 +17,17 @@ async function api(path, opts = {}) {
   if (opts.body !== undefined && typeof opts.body === 'string') {
     headers['Content-Type'] = 'application/json';
   }
-  const resp = await fetch(path, Object.assign({}, opts, { headers }));
+  // H2：暴露模式下附着浏览器保存的 Bearer 令牌；401 时索取一次并重试
+  try { const tok = localStorage.getItem('apiToken'); if (tok && !headers['Authorization']) headers['Authorization'] = 'Bearer ' + tok; } catch (_) {}
+  let resp = await fetch(path, Object.assign({}, opts, { headers }));
+  if (resp.status === 401) {
+    const entered = window.prompt('服务器处于暴露模式，请输入访问令牌（LEARNOS_API_TOKEN）：');
+    if (entered && entered.trim()) {
+      try { localStorage.setItem('apiToken', entered.trim()); } catch (_) {}
+      headers['Authorization'] = 'Bearer ' + entered.trim();
+      resp = await fetch(path, Object.assign({}, opts, { headers }));
+    }
+  }
   let data = null;
   try { data = await resp.json(); } catch (_) { /* pdf 等非 JSON 响应 */ }
   if (!resp.ok) {

@@ -444,8 +444,13 @@ async function saveSettings() {
   const master = document.getElementById('setMasterPassword').value;
   if (master) body.master_password = master;
   try {
-    await api('/api/settings', { method: 'PUT', body });
-    toast(t('set.saved'));
+    const r = await api('/api/settings', { method: 'PUT', body });
+    // M5：后端回传被拒字段（非法值未生效），必须提示而不是假装全保存成功
+    if (r.rejected && r.rejected.length) {
+      toast(t('set.savedWithRejected').replace('{f}', r.rejected.map(x => x.key).join(', ')), 'error');
+    } else {
+      toast(t('set.saved'));
+    }
     loadSettings();
   } catch(e) { toast(e.message, 'error'); }
 }
@@ -538,6 +543,41 @@ async function importData(input) {
     toast(t('import.done').replace('{n}', r.imported).replace('{b}', r.backup.split(/[\\/]/).pop()));
     loadDashboard();
   } catch(e) { toast(t('import.fail').replace('{m}', e.message), 'error'); }
+  input.value = '';
+}
+
+async function importMerge(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const ok = await confirmDialog(t('merge.confirm'));
+    if (!ok) { input.value = ''; return; }
+    const r = await api('/api/import/merge', { method: 'POST', body: { backup: text } });
+    const ins = Object.values(r.merged || {}).reduce((s, x) => s + (x.inserted || 0), 0);
+    const upd = Object.values(r.merged || {}).reduce((s, x) => s + (x.updated || 0), 0);
+    toast(t('merge.done').replace('{n}', ins).replace('{u}', upd));
+    loadDashboard();
+  } catch(e) { toast(t('merge.fail').replace('{m}', e.message), 'error'); }
+  input.value = '';
+}
+
+async function importAnki(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  try {
+    // .apkg 是二进制（zip）：原始字节流上传，学科走当前上下文
+    const r = await fetch('/api/import/anki' + withSubject(''), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-Requested-With': 'LearnOS' },
+      body: file,
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || t('msg.requestFail'));
+    const skipped = (data.skipped ? (data.skipped.cloze + data.skipped.empty) : 0) + (data.rejected || 0);
+    toast(t('anki.done').replace('{n}', data.imported).replace('{d}', data.duplicates).replace('{s}', skipped));
+    loadDashboard();
+  } catch(e) { toast(t('anki.fail').replace('{m}', e.message), 'error'); }
   input.value = '';
 }
 

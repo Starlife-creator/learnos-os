@@ -10,7 +10,6 @@ import os
 import sys
 from pathlib import Path
 
-block_cipher = None
 project_root = Path(SPECPATH if 'SPECPATH' in dir() else os.getcwd())
 
 a = Analysis(
@@ -24,10 +23,9 @@ a = Analysis(
     hookspath=[],
     runtime_hooks=[],
     excludes=['tkinter', 'unittest', 'test', 'pydoc'],
-    cipher=block_cipher,
 )
 
-pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+pyz = PYZ(a.pure, a.zipped_data)
 
 exe = EXE(
     pyz,

@@ -73,13 +73,14 @@ set LEARNOS_PORT=9000 && python app.py
 
 ### 数据备份与迁移
 
-- **一键备份/还原**：设置页「一键备份」导出全库 JSON（覆盖全部 20 张业务表，含题库错题建档/作答记录/学科注册/打卡/评分历史/游戏化等），带 sha256 完整性校验；「还原」先自动备份现库再重建回填。
+- **一键备份/还原**：设置页「一键备份」导出全库 JSON（覆盖全部 28 张业务表，含题库错题建档/作答记录/学科注册/打卡/评分历史/游戏化等），带 sha256 完整性校验；「还原」先自动备份现库再重建回填。
+- **合并同步（文件级跨设备同步）**：设置页「合并同步」可把另一台设备导出的备份 JSON **增量合并**进本机（不清空）：按主键逐行判定，新行插入、同主键按时间戳新者胜；删除不传播。云端实时同步不在当前范围内（见审计 P2-1）。
 - **导出**：概览页「导出数据」生成 `learnos_YYYY-MM-DD.json`（题目 + 提示 + 复习记录）。
 - **导入**：概览页「导入数据」会**先自动备份**当前数据库，再以参数化写入导入，不会造成注入或数据损坏。导入前会弹出确认框。
 
 ### 安全
 
-- 所有写请求（POST/PUT/DELETE）需携带 `X-Requested-With` 头，缺失即 403——防范同机恶意网页对 localhost 的跨站调用；暴露模式（`LEARNOS_HOST` 非回环）下还要求 `Authorization: Bearer <LEARNOS_API_TOKEN>`。
+- 所有写请求（POST/PUT/DELETE）需携带 `X-Requested-With` 头，缺失即 403——防范同机恶意网页对 localhost 的跨站调用；暴露模式（`LEARNOS_HOST` 非回环）下，写请求与**全部读接口**（`/api/*`、`/media/*`，`/api/health` 除外）都要求 `Authorization: Bearer <LEARNOS_API_TOKEN>`，浏览器首次访问时会弹框索取令牌并保存在本机浏览器中。
 - 全库导出/备份/还原端点额外要求**一次性导出挑战令牌**：同源前端每次导出/还原前 `POST /api/export/challenge` 取一个 60s 内单次有效、绑定客户端 IP 的 HMAC 签名令牌（用后即焚，防重放）；`EXPORT_TOKEN` 仅作服务端签名密钥，**不再随 `/api/bootstrap` 回显**。跨源网页既读不到也无法伪造；失败尝试计入限流。
 - 所有响应携带 Content-Security-Policy 头：script-src 收紧为仅同源（无内联脚本），阻断外部脚本加载；AI 出站端点做协议白名单 + 重定向拦截 + 本地端点开关（SSRF 防护）。
 - SQLite 启用 WAL 模式提升并发读写；日志写入 `learnos.log`（滚动 1MB × 3，自动脱敏密钥）；破坏性操作（删题/清空学科/导入/还原/备份导出）追加最小审计到 `data/audit.log`（IP + 时间 + 动作，不记敏感内容）。
@@ -91,7 +92,7 @@ set LEARNOS_PORT=9000 && python app.py
 |---------|------|------|------|
 | `LEARNOS_HOST` | 监听地址，**决定是否暴露** | `127.0.0.1` | 回环 = 仅本机；`0.0.0.0`/局域网 IP = 对网络开放 |
 | `LEARNOS_ALLOW_LAN` | 仅抑制「暴露但未显式放行」启动警告 | 空 | 不改变任何鉴权行为 |
-| `LEARNOS_API_TOKEN` | 暴露态写鉴权 Bearer 令牌 | 空 | 暴露模式且为空 → **启动即拒绝**（绝不静默回退无认证） |
+| `LEARNOS_API_TOKEN` | 暴露态读写鉴权 Bearer 令牌 | 空 | 暴露模式且为空 → **启动即拒绝**（绝不静默回退无认证） |
 | `LEARNOS_EXPORT_TOKEN` | 导出挑战 HMAC 签名密钥 | 随机生成 | 设置可跨重启稳定；缺失则每次启动换新（在途导出会失效，属预期） |
 | `LEARNOS_CHALLENGE_TTL` | 导出挑战有效期（秒） | `60` | 单次有效，用后即焚 |
 
@@ -106,6 +107,13 @@ set LEARNOS_PORT=9000 && python app.py
 - **动态 PWA 清单**：`index.html` 直接引用静态 `static/manifest.json`，另开一个接口供同一份文件是纯粹的第二事实来源。
 
 `/api/material/cards` 不属于此类——它在学习页有真实入口（选中文本 → 卡片草稿 → 确认落库）。
+
+### 内容与维护口径（种子收敛，审计 P2-3）
+
+- **精修学科（3 个）**：物理 / 化学 / 数学——内置注册、种子题库与图谱经过维护，是 README 功能描述的口径对象。
+- **实验种子（约 17 个学科）**：`data/seed_concepts_*.json` 另有生物、历史、地理等学科的概念种子，启动时自动注册为非内置学科（`builtin=0`）。它们是**实验内容**：可用但未经精修背书，质量不作承诺；其生成脚本 `scripts/gen_*.py` 已**冻结**，不再新增学科种子——产品方向是「用你自己的材料」（资料导入 / Anki 导入），而非堆学科数量。
+- **冻结功能**：游戏化（`gamification.py`）与进度包社交分享（`social.py`）保留现状、不再扩张。
+- **可选模块**：AI 口试（`oral.py`）保留为可选模块，未配置 AI 时不影响其余功能，不再扩张。
 
 ## 项目结构
 
@@ -141,10 +149,10 @@ learnos-os/
   oral.py          # AI 口试 / 费曼自评
   exam.py          # 试卷模式
   auth.py / ratelimit.py / validate.py / errors.py / resp.py  # 鉴权、限流、校验、错误与响应
-  gamification.py / social.py / profile.py / ocr.py / keystore.py / backup.py / trash.py / telemetry.py
-  interop.py / agent_rules.py
+  gamification.py / social.py / profile.py / ocr.py / keystore.py / backup.py / anki_import.py / trash.py / telemetry.py
+  interop.py / agent_rules.py / jsonutil.py  # JSON 容错解析唯一实现
   vendor/fsrs/     # 内置 FSRS-6 纯 Python 实现
-  data/            # 三学科种子数据（概念 + 题目）
+  data/            # 种子数据：3 个精修学科（概念 + 题目）+ 约 17 个实验学科（仅概念，见「内容与维护口径」）
   docs/decisions/  # 架构决策记录（ADR）
   static/
     index.html     # 前端主页面

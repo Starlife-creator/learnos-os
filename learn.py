@@ -212,7 +212,8 @@ def _inline(text: str, wiki: dict[str, str] | None = None) -> str:
         inner = m.group(1)
         if u is None:
             return inner
-        ext = ' rel="noopener nofollow" target="_blank"' if u.startswith(("http:", "https:")) else ""
+        ext = (' rel="noopener nofollow" target="_blank"'
+               if u.startswith(("http:", "https:", "//")) else "")
         return f'<a href="{escape(u, quote=True)}"{ext}>{inner}</a>'
 
     text = _IMG_RE.sub(_img, text)
@@ -414,22 +415,14 @@ def _resolve_material_file(path: str) -> Path:
 
 
 def safe_relative(path: str) -> Path | None:
-    """工作区内相对路径校验（本模块自带版本）。
+    """工作区内相对路径校验。
 
-    与 rag._safe_relative 语义一致，但 APP_DIR 取自调用时的 config.APP_DIR
-    （动态读取），避免模块导入期绑定导致测试重绑/打包重定位失效。
+    R2-9：实现已收敛到 config.safe_join（唯一实现，动态读 APP_DIR，
+    避免导入期绑定导致测试重绑/打包重定位失效），本函数仅作兼容别名。
     """
-    from config import APP_DIR
-    raw = str(path or "").strip()
-    if not raw:
-        return None
-    fp = (APP_DIR / raw).resolve() if not Path(raw).is_absolute() else Path(raw).resolve()
-    try:
-        fp.relative_to(Path(APP_DIR).resolve())
-    except ValueError:
-        LOG.warning("学习台路径越界被拒: %s", raw)
-        return None
-    return fp
+    import config
+
+    return config.safe_join(path, log_label="学习台路径")
 
 
 def _wiki_map(subject: str) -> dict[str, str]:
@@ -626,6 +619,29 @@ def _plain_text_of(fp: Path, fmt: str) -> str | None:
         return None
 
 
+# R2-17：教材纯文本缓存。search_materials 此前每次查询把全部教材
+# 整文件读盘 + lower（200 文件未命中约 106 ms）。以 (路径, mtime, 大小)
+# 为键缓存提取结果，文件变更自动失效；条数设粗上限防长驻进程膨胀。
+_TEXT_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _plain_text_cached(fp: Path, fmt: str) -> str | None:
+    try:
+        st = fp.stat()
+        key = (str(fp), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return _plain_text_of(fp, fmt)
+    hit = _TEXT_CACHE.get(key)
+    if hit is not None:
+        return hit
+    text = _plain_text_of(fp, fmt)
+    if text is not None:
+        if len(_TEXT_CACHE) >= 64:
+            _TEXT_CACHE.clear()
+        _TEXT_CACHE[key] = text
+    return text
+
+
 def search_materials(subject: str, q: str, k: int = 8) -> list[dict[str, Any]]:
     q = str(q or "").strip()
     if len(q) < 2:
@@ -635,7 +651,7 @@ def search_materials(subject: str, q: str, k: int = 8) -> list[dict[str, Any]]:
         if len(hits) >= k:
             break
         fp = _resolve_material_file(mat["path"])
-        text = _plain_text_of(fp, mat["fmt"])
+        text = _plain_text_cached(fp, mat["fmt"])
         if not text:
             continue
         low_q, low_text = q.lower(), text.lower()

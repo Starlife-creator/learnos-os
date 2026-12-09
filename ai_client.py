@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ipaddress
 import copy
+import http.client
 import random
 import json
 import os
@@ -67,6 +68,7 @@ def _ensure_cache_table() -> None:
 
 def cache_get(key: str) -> dict[str, Any] | None:
     """读缓存：先内存后 DB；命中返回 dict，过期/缺失返回 None。"""
+    _ensure_cache_table()
     import hashlib
     k = hashlib.sha256(key.encode("utf-8")).hexdigest()
     mem = _result_mem.get(k)
@@ -106,6 +108,7 @@ def cache_get(key: str) -> dict[str, Any] | None:
 
 def cache_set(key: str, value: dict[str, Any]) -> None:
     """写缓存（DB + 内存）。内存容量超限时清最旧。"""
+    _ensure_cache_table()
     import hashlib
     try:
         k = hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -115,6 +118,12 @@ def cache_set(key: str, value: dict[str, Any]) -> None:
             conn.execute(
                 "INSERT OR REPLACE INTO ai_result_cache(cache_key, payload, created_at) VALUES (?, ?, ?)",
                 (k, payload, now()))
+            # R3 审计 F12：DB 层过期条目旧实现只在被按 key 读到时才删，
+            # 从不复读的 key 永久滞留、表只涨不缩。写入时顺带全表清扫
+            # 一次过期行（created_at 与 now() 同为本地 ISO 串，可字符串比较）。
+            from datetime import datetime as _dt
+            cutoff = _dt.fromtimestamp(time.time() - _RESULT_CACHE_TTL).isoformat(timespec="seconds")
+            conn.execute("DELETE FROM ai_result_cache WHERE created_at < ?", (cutoff,))
         _result_mem[k] = (time.time(), value)
         if len(_result_mem) > _CACHE_MAX_MEM:
             oldest = sorted(_result_mem.items(), key=lambda kv: kv[1][0])[: len(_result_mem) - _CACHE_MAX_MEM]
@@ -125,8 +134,6 @@ def cache_set(key: str, value: dict[str, Any]) -> None:
         LOG.warning("写结果缓存失败: %s", exc)
         return None
 
-
-_ensure_cache_table()
 
 _settings_cache: dict[str, str] | None = None
 _settings_cache_time: float = 0
@@ -406,7 +413,10 @@ def _model_preset_body(model: str, base: str) -> dict[str, Any]:
         try:
             if preset["match"](model, base):
                 return dict(preset["body"])
-        except Exception:
+        except Exception as exc:
+            # 探测式匹配：单个预设的 match 抛错只跳过该预设（R2 治理：
+            # 宽泛捕获允许，但必须留痕，不再静默）
+            LOG.debug("模型预设匹配异常，跳过该预设: %s", exc)
             continue
     return {}
 
@@ -548,6 +558,135 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
+# ── 审计 L2：DNS 重绑定时间窗收口 ─────────────────────────────
+# _check_ai_target 在校验时解析一次主机名，urllib 连接时又解析一次，
+# 两次之间 DNS 应答可被替换（重绑定）使连接落到未校验的内网地址。
+# 以下实现把「解析+校验+连接」收成一步：先解析并逐个校验全部地址，
+# 再让连接只连到已校验的 IP（TLS 的 SNI/证书校验仍用原主机名）。
+
+def _resolve_pinned_ips(url: str) -> list[str] | None:
+    """解析 URL 主机并校验全部应答地址，返回已校验 IP 列表（连接时逐个尝试）。
+
+    - IP 字面量直接返回（无重绑定面）；
+    - 未开启 allow_local_ai 时，任一应答地址落在本地/内网即抛 ValueError；
+    - 解析失败返回 None（交由连接层按原路径报错）。
+    """
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    if not host:
+        return None
+    try:
+        ipaddress.ip_address(host)
+        return [host]
+    except ValueError:
+        pass
+    port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, OSError):
+        return None
+    addrs: list[str] = []
+    for info in infos:
+        ip = str(info[4][0])
+        if ip not in addrs:
+            addrs.append(ip)
+    if not addrs:
+        return None
+    if get_cached_settings().get("allow_local_ai", "1") != "1":
+        for ip in addrs:
+            addr = ipaddress.ip_address(ip)
+            if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved:
+                raise ValueError(
+                    "AI 端点域名解析到本地/内网地址（疑似 DNS 重绑定），已拒绝连接")
+    return addrs
+
+
+def _connect_first(ips: list[str], port: int, timeout: float,
+                   source_address) -> socket.socket:
+    """按顺序尝试已校验 IP，返回第一条连通的 socket（全失败抛最后异常）。"""
+    last_exc: OSError | None = None
+    for ip in ips:
+        try:
+            return socket.create_connection((ip, port), timeout, source_address)
+        except OSError as exc:
+            last_exc = exc
+    assert last_exc is not None
+    raise last_exc
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """只连接已校验 IP 的 HTTP 连接（Host 头仍用原主机名）。"""
+
+    def __init__(self, host: str, pinned_ips: list[str], *args: Any, **kwargs: Any) -> None:
+        super().__init__(host, *args, **kwargs)
+        self._pinned_ips = pinned_ips
+
+    def connect(self) -> None:
+        self.sock = _connect_first(
+            self._pinned_ips, self.port, self.timeout, self.source_address)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """只连接已校验 IP 的 HTTPS 连接（SNI/证书校验仍用原主机名）。"""
+
+    def __init__(self, host: str, pinned_ips: list[str], *args: Any, **kwargs: Any) -> None:
+        super().__init__(host, *args, **kwargs)
+        self._pinned_ips = pinned_ips
+
+    def connect(self) -> None:
+        self.sock = _connect_first(
+            self._pinned_ips, self.port, self.timeout, self.source_address)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if self._tunnel_host:
+            self._tunnel()
+        if self._context:
+            self.sock = self._context.wrap_socket(
+                self.sock, server_hostname=self.host)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, pinned_ips: list[str]) -> None:
+        super().__init__()
+        self._pinned_ips = pinned_ips
+
+    def http_open(self, req: urllib.request.Request):  # type: ignore[override]
+        ips = self._pinned_ips
+        return self.do_open(
+            lambda host, timeout=None, **kw: _PinnedHTTPConnection(
+                host, ips, timeout=timeout), req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pinned_ips: list[str]) -> None:
+        super().__init__()
+        self._pinned_ips = pinned_ips
+
+    def https_open(self, req: urllib.request.Request):  # type: ignore[override]
+        ips = self._pinned_ips
+        return self.do_open(
+            lambda host, timeout=None, **kw: _PinnedHTTPSConnection(
+                host, ips, timeout=timeout, **kw),
+            req, context=self._context, check_hostname=self._check_hostname)
+
+
+def _open_checked(request: urllib.request.Request, timeout: float):
+    """出站统一入口：_check_ai_target 校验 → 解析并钉住已校验 IP → 禁重定向打开。
+
+    解析失败（返回 None）时退回普通 _OPENER，让连接层暴露原始错误。
+    """
+    url = request.full_url
+    _check_ai_target(url)
+    pinned = _resolve_pinned_ips(url)
+    if pinned is None:
+        return _OPENER.open(request, timeout=timeout)
+    opener = urllib.request.build_opener(
+        _NoRedirect, _PinnedHTTPHandler(pinned), _PinnedHTTPSHandler(pinned))
+    return opener.open(request, timeout=timeout)
+
+
 def _cached_tokens(usage: dict[str, Any]) -> int:
     """输入侧 prompt 缓存命中 token：DeepSeek / OpenAI 兼容字段，缺失为 0。"""
     try:
@@ -574,10 +713,9 @@ def _retry_sleep(attempt: int, extra: float = 0.0) -> float:
 
 
 def _post_json(url: str, payload: bytes, headers: dict[str, str], timeout: int = 45) -> dict[str, Any]:
-    """发送 POST 并解析 JSON（入口过 _check_ai_target，经 _OPENER 禁重定向）。"""
-    _check_ai_target(url)
+    """发送 POST 并解析 JSON（经 _open_checked：校验+钉 IP+禁重定向）。"""
     request = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-    with _OPENER.open(request, timeout=timeout) as response:
+    with _open_checked(request, timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -615,7 +753,9 @@ def call_ai(
             _dropped_preset = True
             LOG.warning("AI 请求 400：去掉可选参数（thinking 预设/缓存断点/response_format）后重试。")
             return m2, p2
-        except Exception:
+        except Exception as exc:
+            # 降级重试本身也失败：返回空让上层走统一失败路径（留痕）
+            LOG.debug("去掉可选参数重试仍失败: %s", exc)
             return "", None
 
     last_error: Exception | None = None
@@ -712,12 +852,16 @@ def embed(texts: list[str], model: str | None = None) -> list[list[float]]:
     if key:
         headers["Authorization"] = f"Bearer {key}"
     payload = json.dumps({"model": model, "input": texts}).encode("utf-8")
+    # 审计 L1：embed 此前是唯一绕过 SSRF 校验与禁重定向的出站路径，
+    # 现与其他调用点统一走 _open_checked。
     request = urllib.request.Request(url, data=payload, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(request, timeout=60) as resp:
+        with _open_checked(request, 60) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"embedding 请求失败 HTTP {exc.code}") from exc
+    except ValueError:
+        raise  # 出站边界校验（SSRF）的拒绝不是「不可达」，原样上抛
     except Exception as exc:
         raise RuntimeError(f"embedding 接口不可达: {exc}") from exc
     items = sorted(data.get("data") or [], key=lambda x: x.get("index", 0))
@@ -746,12 +890,11 @@ def call_ai_stream(
     model, url, payload, headers, start = _prepare_ai_request(
         messages, max_tokens, tier, route, stream=True,
     )
-    _check_ai_target(url)  # 与非流式同一出站边界校验
     request = urllib.request.Request(
         url, data=payload, headers=headers, method="POST",
     )
     try:
-        response = _OPENER.open(request, timeout=120)
+        response = _open_checked(request, 120)  # 与非流式同一出站边界
     except Exception as exc:
         record(route=route, model=model, ok=False,
                error_kind=type(exc).__name__, start=start)
@@ -777,8 +920,9 @@ def call_ai_stream(
                     try:
                         if isinstance(piece, dict) and piece.get("usage"):
                             usage_seen.update(piece["usage"])
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        # usage 汇总块形状异常只影响计量，不影响正文流（留痕）
+                        LOG.debug("流式 usage 汇总解析异常: %s", exc)
                     delta = ""
                 if delta:
                     saw_content = True

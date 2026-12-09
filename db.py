@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
 
-from config import DB_PATH, SCHEMA, DEFAULT_SETTINGS, LOG
+from config import DB_PATH, SCHEMA, DEFAULT_SETTINGS, LOG, TZ
 
 _SQL_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -52,7 +52,10 @@ _CONN_REAP_THRESHOLD = 8
 
 
 def now() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+    # R2-8：时间戳统一按业务时区（config.TZ）生成、仍存 naive ISO 串，
+    # 与 local_today() 的日期锚点自洽；进程时区不再污染 created_at 等
+    # 按日期前缀过滤的字段。
+    return datetime.now(TZ).replace(tzinfo=None).isoformat(timespec="seconds")
 
 
 # 生产级 PRAGMA（§1.3/§16.1）：在 journal_mode=WAL 之后统一追加。
@@ -202,25 +205,46 @@ def close_all_connections() -> None:
 
 
 @contextmanager
-def db():
+def db(write: bool = False):
+    """线程本地连接 + 事务边界。write=True 时同时持有 DB_LOCK（R2-15）。
+
+    此前写路径靠「调用方记得写 with DB_LOCK, db()」的约定自律（实测
+    存量写点确实都在锁内，但无机制保障）。新代码写库应直接用
+    db(write=True)：本线程首个 write 帧获取 DB_LOCK 并持有到该帧
+    退出，嵌套 write 帧只计数不重复获取；与外层已有的
+    `with DB_LOCK, db()` 混用安全（RLock 同线程可重入）。读路径仍用
+    db()，不付锁成本。
+    """
     conn = _thread_conn()
     depth = getattr(_TLS, "depth", 0)
-    if depth == 0:
-        # 最外层：负责事务边界（with conn 提交/回滚）
-        _TLS.depth = 1
-        try:
-            with conn:
+    holds_lock = False
+    if write:
+        if getattr(_TLS, "write_depth", 0) == 0:
+            DB_LOCK.acquire()
+            holds_lock = True
+        _TLS.write_depth = getattr(_TLS, "write_depth", 0) + 1
+    try:
+        if depth == 0:
+            # 最外层：负责事务边界（with conn 提交/回滚）
+            _TLS.depth = 1
+            try:
+                with conn:
+                    yield conn
+            finally:
+                _TLS.depth = 0
+        else:
+            # 嵌套 db()（如 handler 内调 rows()/row() 内部又开 db()）：
+            # 复用同一连接但不再套 `with conn`，避免内层提前 commit 破坏外层事务原子性。
+            _TLS.depth = depth + 1
+            try:
                 yield conn
-        finally:
-            _TLS.depth = 0
-    else:
-        # 嵌套 db()（如 handler 内调 rows()/row() 内部又开 db()）：
-        # 复用同一连接但不再套 `with conn`，避免内层提前 commit 破坏外层事务原子性。
-        _TLS.depth = depth + 1
-        try:
-            yield conn
-        finally:
-            _TLS.depth = depth
+            finally:
+                _TLS.depth = depth
+    finally:
+        if write:
+            _TLS.write_depth -= 1
+            if holds_lock:
+                DB_LOCK.release()
 
 
 def _v31_normalize_concept_ids(conn: sqlite3.Connection) -> int:
@@ -255,18 +279,23 @@ def _v31_normalize_concept_ids(conn: sqlite3.Connection) -> int:
     return changed
 
 
-def _migrate(conn: sqlite3.Connection) -> None:
-    """版本化数据库迁移：每次 schema 变更新增一个版本条目。"""
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS schema_version (
-            version INTEGER PRIMARY KEY,
-            applied_at TEXT NOT NULL
-        )
-    """)
-    row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
-    current = row[0] if row and row[0] is not None else 0
+# 当前最新 schema 版本（新增迁移时同步 +1；init_db 快速路径据此判断）
+_LATEST_SCHEMA_VERSION = 40
 
-    # v1: v0.1 → v0.2 — 添加 ease_factor 和 repetition 列
+
+def _schema_is_current(conn: sqlite3.Connection) -> bool:
+    try:
+        row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+    except sqlite3.Error:
+        return False
+    return bool(row) and row[0] is not None and int(row[0]) >= _LATEST_SCHEMA_VERSION
+
+
+# ── 迁移分段（R2 深化②：原 _migrate 单函数近 770 行，按版本段拆分；
+# 每段内的版本块逐字保留，执行顺序由 _MIGRATION_STEPS 保证）──
+
+
+def _migrate_v1_10(conn: sqlite3.Connection, current: int) -> None:
     if current < 1:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(problems)").fetchall()}
         if "ease_factor" not in cols:
@@ -398,6 +427,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         LOG.info("数据库已迁移到 v10 (A2 知识图谱 concepts/concept_links/concept_progress/concept_ids)")
 
     # v11: A5 Feynman 口述反转 — oral_sessions 加模式/关联题目/自评表
+
+
+def _migrate_v11_20(conn: sqlite3.Connection, current: int) -> None:
     if current < 11:
         ocols = {r[1] for r in conn.execute("PRAGMA table_info(oral_sessions)").fetchall()}
         if "mode" not in ocols:
@@ -441,7 +473,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_rag_chunks_doc ON rag_chunks(doc_id)")
         try:
-            conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS rag_fts USING fts5(content, tokenize='unicode61')")
+            # R2-6：trigram 分词支持中文子串检索；unicode61 把整串中文当
+            # 单个 token，子串/逐字查询都命中不了。旧库由 v38 迁移重建。
+            conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS rag_fts USING fts5(content, tokenize='trigram')")
         except sqlite3.OperationalError:
             LOG.warning("FTS5 不可用，RAG 检索将仅使用 BM25（可选降级）")
         conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (13, ?)", (now(),))
@@ -599,6 +633,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         LOG.info("数据库已迁移到 v20 (ai_telemetry.cached_tokens)")
 
     # v21: 学习小组本地优先打卡（§34.2/§42.3）— 问责/连续天数，不暴露任何题目或答案。
+
+
+def _migrate_v21_30(conn: sqlite3.Connection, current: int) -> None:
     if current < 21:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS study_checkins (
@@ -801,6 +838,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
     #   ",1,7,"   ← 正确格式
     # 读取端靠 split+isdigit 侥幸不崩，但任何精确等值匹配都不可靠。
     # 写入端已统一为 graph.concept_csv()，此处只做一次性数据清洗。
+
+
+def _migrate_v31_40(conn: sqlite3.Connection, current: int) -> None:
     if current < 31:
         _v31_normalize_concept_ids(conn)
         # 索引取舍全部经实测（computer 学科，concept_links 10774 行 / hints）：
@@ -1001,6 +1041,109 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (37, ?)", (now(),))
         LOG.info("数据库已迁移到 v37 (统一可复习项读模型视图 review_items/review_log)")
 
+    # v38: RAG FTS 改 trigram 分词（R2-6）——unicode61 把整串中文建成单个
+    # token，中文子串查询永远命中不了 rag_fts，FTS 分支实际失效。旧库在此
+    # 按 rag_chunks 全量重建索引；已是 trigram（新库 v13 直接建）则跳过。
+    if current < 38:
+        try:
+            fts_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='rag_fts'").fetchone()
+            if fts_row is None:
+                conn.execute("CREATE VIRTUAL TABLE rag_fts USING fts5(content, tokenize='trigram')")
+            elif "trigram" not in (fts_row[0] or ""):
+                conn.execute("DROP TABLE rag_fts")
+                conn.execute("CREATE VIRTUAL TABLE rag_fts USING fts5(content, tokenize='trigram')")
+                conn.execute("INSERT INTO rag_fts(rowid, content) SELECT id, content FROM rag_chunks")
+        except sqlite3.OperationalError:
+            LOG.warning("FTS5 不可用，RAG 检索将仅使用 BM25（可选降级）")
+        conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (38, ?)", (now(),))
+        LOG.info("数据库已迁移到 v38 (RAG FTS 改 trigram 分词，中文子串可检索)")
+    if current < 39:
+        # 手工构造的旧库回放可能没有 cards 表（v25 块不会重跑），缺表跳过
+        has_cards = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cards'").fetchone()
+        cols = ({r[1] for r in conn.execute("PRAGMA table_info(cards)").fetchall()}
+                if has_cards else set())
+        if has_cards and "image_path" not in cols:
+            conn.execute("ALTER TABLE cards ADD COLUMN image_path TEXT NOT NULL DEFAULT ''")
+        if has_cards and "occlusions" not in cols:
+            conn.execute("ALTER TABLE cards ADD COLUMN occlusions TEXT NOT NULL DEFAULT '[]'")
+        conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (39, ?)", (now(),))
+        LOG.info("数据库已迁移到 v39 (卡片图片挖空：image_path/occlusions 列)")
+
+    # v40: reviews 增 completed_at（R3 审计 F2）——旧语义下 reviews 行的
+    #   created_at 是「本行被创建的时刻」，即上一轮复习完成（或题目新建）的
+    #   时刻，而不是本轮复习完成的时刻；今日小结/周月报/连续天数/FSRS 训练
+    #   时间戳全部整体错位一轮。complete() 的不变量是「完成即插入后继行」，
+    #   故历史行的真实完成时刻 = 后继行的 created_at，可精确回填；无后继行
+    #   的已完成行（旧版本/手工数据）留 NULL，消费侧统一 COALESCE 回退。
+    #   review_log 视图把 COALESCE(completed_at, created_at) 仍以
+    #   created_at 之名暴露，下游口径零改动即纠正。
+    if current < 40:
+        has_reviews = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reviews'").fetchone()
+        rcols = ({r[1] for r in conn.execute("PRAGMA table_info(reviews)").fetchall()}
+                 if has_reviews else set())
+        if has_reviews and "completed_at" not in rcols:
+            conn.execute("ALTER TABLE reviews ADD COLUMN completed_at TEXT")
+            conn.execute("""
+                UPDATE reviews SET completed_at = (
+                    SELECT MIN(n.created_at) FROM reviews n
+                    WHERE n.problem_id = reviews.problem_id AND n.id > reviews.id)
+                WHERE completed = 1
+            """)
+            conn.execute("DROP VIEW IF EXISTS review_log")
+            conn.execute("""
+                CREATE VIEW review_log AS
+                SELECT 'problem' AS item_type, r.problem_id AS item_id, p.subject AS subject,
+                       CAST(r.result AS INTEGER) AS rating,
+                       COALESCE(r.completed_at, r.created_at) AS created_at,
+                       r.due_date AS due_date, r.interval_days AS interval_days,
+                       r.id AS log_id
+                  FROM reviews r JOIN problems p ON p.id = r.problem_id
+                 WHERE r.completed = 1
+                UNION ALL
+                SELECT 'card', cr.card_id, c.subject, cr.rating, cr.created_at,
+                       cr.due_date, cr.interval_days, cr.id
+                  FROM card_reviews cr JOIN cards c ON c.id = cr.card_id
+                 WHERE cr.undone = 0
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_reviews_problem_completed
+                ON reviews(problem_id, completed)
+            """)
+        conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (40, ?)", (now(),))
+        LOG.info("数据库已迁移到 v40 (reviews.completed_at + review_log 口径纠正)")
+
+
+_MIGRATION_STEPS = (
+    _migrate_v1_10,
+    _migrate_v11_20,
+    _migrate_v21_30,
+    _migrate_v31_40,
+)
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """版本化数据库迁移：每次 schema 变更新增一个版本条目。
+
+    R2 深化②：版本块已按段拆到 _migrate_v1_10 / _v11_20 /
+    _v21_30 / _v31_39，本函数只负责读当前版本并按序调用各段；
+    等价性由 tests.test_schema_snapshot 钉住。
+    """
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS schema_version (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        )
+    """)
+    row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+    current = row[0] if row and row[0] is not None else 0
+
+    # v1: v0.1 → v0.2 — 添加 ease_factor 和 repetition 列
+    for _step in _MIGRATION_STEPS:
+        _step(conn, current)
+
 
 # 内置三科的中文显示名（title）；user 自定义过的中文 title 不会被覆盖。
 _BUILTIN_SUBJECT_TITLES = {
@@ -1086,17 +1229,27 @@ def normalize_subject(subject_id: str) -> str:
 
 
 def subject_exists(subject_id: str) -> bool:
-    with DB_LOCK, db() as conn:
-        return conn.execute(
-            "SELECT 1 FROM subjects WHERE id = ?", (normalize_subject(subject_id),)
-        ).fetchone() is not None
+    """学科是否存在（谓词守卫）：subjects 表尚不存在（如未初始化的库）时
+    返回 False 而非抛 OperationalError（审计 M2）。"""
+    import sqlite3
+
+    try:
+        with DB_LOCK, db() as conn:
+            return conn.execute(
+                "SELECT 1 FROM subjects WHERE id = ?", (normalize_subject(subject_id),)
+            ).fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
 
 
 def init_db() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with DB_LOCK, db() as conn:
-        conn.executescript(SCHEMA)
-        _migrate(conn)
+        # R2-17 快速路径：schema 已是最新版时跳过 SCHEMA 全量执行与迁移
+        # 扫描（此前每次启动约 108 ms）；版本纪律保证最新版库结构完备。
+        if not _schema_is_current(conn):
+            conn.executescript(SCHEMA)
+            _migrate(conn)
         conn.executemany(
             "INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)",
             DEFAULT_SETTINGS.items(),
