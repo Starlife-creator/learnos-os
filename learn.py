@@ -212,7 +212,8 @@ def _inline(text: str, wiki: dict[str, str] | None = None) -> str:
         inner = m.group(1)
         if u is None:
             return inner
-        ext = ' rel="noopener nofollow" target="_blank"' if u.startswith(("http:", "https:")) else ""
+        ext = (' rel="noopener nofollow" target="_blank"'
+               if u.startswith(("http:", "https:", "//")) else "")
         return f'<a href="{escape(u, quote=True)}"{ext}>{inner}</a>'
 
     text = _IMG_RE.sub(_img, text)

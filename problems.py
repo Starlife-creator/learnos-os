@@ -359,11 +359,31 @@ def import_data(data: dict[str, Any]) -> dict[str, Any]:
             old.unlink(missing_ok=True)
     except OSError:
         pass
+    imported = 0
     try:
         with DB_LOCK, db() as conn:
-            conn.execute("DELETE FROM hints")
-            conn.execute("DELETE FROM reviews")
-            conn.execute("DELETE FROM problems")
+            # R3 审计 F5：旧实现无条件清空全库三表再写入——而设置页的导入
+            # 快照只含单个学科的题目（reviews/hints 却是全学科的），一次
+            # 导入会把其他学科的题目连同其复习/提示一并抹掉。改为只清
+            # 快照实际覆盖的学科范围；快照未声明学科时才按全库处理。
+            snap_subjects = sorted({
+                str(p.get("subject", "")).strip()
+                for p in problems if isinstance(p, dict) and str(p.get("subject", "")).strip()
+            })
+            if snap_subjects:
+                marks = ",".join("?" for _ in snap_subjects)
+                conn.execute(
+                    f"DELETE FROM hints WHERE problem_id IN "
+                    f"(SELECT id FROM problems WHERE subject IN ({marks}))", snap_subjects)
+                conn.execute(
+                    f"DELETE FROM reviews WHERE problem_id IN "
+                    f"(SELECT id FROM problems WHERE subject IN ({marks}))", snap_subjects)
+                conn.execute(
+                    f"DELETE FROM problems WHERE subject IN ({marks})", snap_subjects)
+            else:
+                conn.execute("DELETE FROM hints")
+                conn.execute("DELETE FROM reviews")
+                conn.execute("DELETE FROM problems")
             for p in problems:
                 if not isinstance(p, dict):
                     continue
@@ -372,21 +392,34 @@ def import_data(data: dict[str, Any]) -> dict[str, Any]:
                 content = str(p.get("content", "")).strip()
                 if not title or not content:
                     continue
+                # R3 审计 F5：旧 INSERT 漏了 subject 列，快照里的学科被
+                # 静默改写为默认 physics；FSRS 三态/concept_ids/media_path/
+                # methods/variants/starred 也一并丢失。现全部保真写入。
                 conn.execute("""
-                    INSERT INTO problems(id, title, course, topic, content, my_attempt, error_type,
+                    INSERT INTO problems(id, subject, title, course, topic, content, my_attempt, error_type,
                                          error_path, trap_note, shortcut, fix_action,
-                                         tags, tags_status,
-                                         mastery, ease_factor, repetition, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 2.5, 0, ?, ?)
+                                         tags, tags_status, concept_ids, media_path, methods, variants,
+                                         starred, mastery, ease_factor, repetition,
+                                         state, stability, difficulty, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
-                    pid, title, str(p.get("course", "")).strip(), str(p.get("topic", "")).strip(),
+                    pid, str(p.get("subject", "")).strip() or "physics",
+                    title, str(p.get("course", "")).strip(), str(p.get("topic", "")).strip(),
                     content, str(p.get("my_attempt", "")).strip(), normalize_error_type(p.get("error_type", "待诊断")),
                     str(p.get("error_path", "")).strip(), str(p.get("trap_note", "")).strip(),
                     str(p.get("shortcut", "")).strip(), str(p.get("fix_action", "")).strip(),
                     json.dumps(p.get("tags", []), ensure_ascii=False), str(p.get("tags_status", "none")).strip(),
+                    str(p.get("concept_ids", "[]")), str(p.get("media_path", "")).strip(),
+                    json.dumps(_as_str_list(p.get("methods")), ensure_ascii=False),
+                    json.dumps(p.get("variants", []), ensure_ascii=False),
+                    1 if p.get("starred") else 0,
                     clamp_mastery(int(p.get("mastery", 1))),
+                    float(p.get("ease_factor", 2.5) or 2.5), int(p.get("repetition", 0) or 0),
+                    float(p.get("state", 0) or 0), float(p.get("stability", 0) or 0),
+                    float(p.get("difficulty", 0) or 0),
                     str(p.get("created_at", now())), str(p.get("updated_at", now())),
                 ))
+                imported += 1
             # 导入提示记录
             for h in data.get("hints", []):
                 if not isinstance(h, dict):
@@ -401,14 +434,22 @@ def import_data(data: dict[str, Any]) -> dict[str, Any]:
                 if not isinstance(rv, dict):
                     continue
                 conn.execute(
-                    "INSERT INTO reviews(problem_id, due_date, interval_days, result, completed, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO reviews(problem_id, due_date, interval_days, result, completed, variant_id, created_at, completed_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (int(rv.get("problem_id", 0)), str(rv.get("due_date", "")).strip(),
                      int(rv.get("interval_days", 1)), str(rv.get("result", "")).strip(),
-                     int(rv.get("completed", 0)), str(rv.get("created_at", now()))),
+                     int(rv.get("completed", 0)), int(rv.get("variant_id", 0) or 0),
+                     str(rv.get("created_at", now())), rv.get("completed_at")),
                 )
-    except (ValueError, KeyError) as exc:
+    except ProblemsError:
+        raise
+    except Exception as exc:
+        # 含 sqlite3.IntegrityError（重复 id 等）：旧实现只捕 ValueError/
+        # KeyError，主键冲突会穿透成 500；导入类失败统一按 400 回报。
         raise ProblemsError(f"导入失败: {exc}", 400)
-    return {"imported": len(problems), "backup": str(backup)}
+    # imported 只计实际写入行数（旧实现返回 len(problems)，把跳过的
+    # 无效行也算进去，误导用户核对数量）。
+    return {"imported": imported, "backup": str(backup)}
 
 
 def log_variant_result(conn: Any, review: dict[str, Any], rating: int) -> None:

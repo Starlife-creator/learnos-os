@@ -696,14 +696,18 @@ def save_upload(name: str, stream, content_length: int = 0,
     文件名白名单化防路径穿越，仅接受 md/txt/pdf 扩展。
     """
     from config import APP_DIR
-    if content_length < 0:
-        raise ValueError("请求缺少合法的 Content-Length")
+    if content_length <= 0:
+        # 0 长度旧实现会成功落一个空文件并回 201（R3 审计 F14）。
+        raise ValueError("请求缺少合法的 Content-Length 或文件为空")
     if content_length > max_bytes:
         raise ValueError("文件超过 100MB 上限")
     safe = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fa5.]", "_", str(name).strip())[:80] or "upload.md"
     if not safe.lower().endswith((".md", ".txt", ".pdf")):
         safe += ".md"
-    if ".." in safe or "/" in safe or "\\" in safe:
+    # 消毒正则已把 / 与 \\ 替换为 _（原分隔符以 _ 的面貌留下）。旧实现
+    # 用子串判断 ".." 会误杀 a..b.md 这类合法名；改为只拒绝「点段」：
+    # 位于开头或紧邻 ./_ 的 ".."（如 ../../evil.md 消毒后的 .._.._evil.md）。
+    if re.search(r"(^|[._])\.\.($|[._])", safe) or "/" in safe or "\\" in safe:
         raise ValueError("文件名不合法")
     uploads = APP_DIR / "uploads"
     uploads.mkdir(exist_ok=True)

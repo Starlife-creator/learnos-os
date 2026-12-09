@@ -207,7 +207,11 @@ class MaterialMixin:
             self.json_response({"items": [], "error": "缺少查询词"}, 400)
             return
         import rag
-        k = min(10, max(1, int(qs.get("k", ["5"])[0] or 5)))
+        try:
+            k = min(10, max(1, int(qs.get("k", ["5"])[0] or 5)))
+        except ValueError:
+            self.json_response({"items": [], "error": "参数 k 不合法"}, 400)
+            return
         items = rag.search(q, k)
         docs = {d["id"]: d for d in rag.list_docs()}
         for item in items:

@@ -68,6 +68,7 @@ def _ensure_cache_table() -> None:
 
 def cache_get(key: str) -> dict[str, Any] | None:
     """读缓存：先内存后 DB；命中返回 dict，过期/缺失返回 None。"""
+    _ensure_cache_table()
     import hashlib
     k = hashlib.sha256(key.encode("utf-8")).hexdigest()
     mem = _result_mem.get(k)
@@ -107,6 +108,7 @@ def cache_get(key: str) -> dict[str, Any] | None:
 
 def cache_set(key: str, value: dict[str, Any]) -> None:
     """写缓存（DB + 内存）。内存容量超限时清最旧。"""
+    _ensure_cache_table()
     import hashlib
     try:
         k = hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -116,6 +118,12 @@ def cache_set(key: str, value: dict[str, Any]) -> None:
             conn.execute(
                 "INSERT OR REPLACE INTO ai_result_cache(cache_key, payload, created_at) VALUES (?, ?, ?)",
                 (k, payload, now()))
+            # R3 审计 F12：DB 层过期条目旧实现只在被按 key 读到时才删，
+            # 从不复读的 key 永久滞留、表只涨不缩。写入时顺带全表清扫
+            # 一次过期行（created_at 与 now() 同为本地 ISO 串，可字符串比较）。
+            from datetime import datetime as _dt
+            cutoff = _dt.fromtimestamp(time.time() - _RESULT_CACHE_TTL).isoformat(timespec="seconds")
+            conn.execute("DELETE FROM ai_result_cache WHERE created_at < ?", (cutoff,))
         _result_mem[k] = (time.time(), value)
         if len(_result_mem) > _CACHE_MAX_MEM:
             oldest = sorted(_result_mem.items(), key=lambda kv: kv[1][0])[: len(_result_mem) - _CACHE_MAX_MEM]
@@ -126,8 +134,6 @@ def cache_set(key: str, value: dict[str, Any]) -> None:
         LOG.warning("写结果缓存失败: %s", exc)
         return None
 
-
-_ensure_cache_table()
 
 _settings_cache: dict[str, str] | None = None
 _settings_cache_time: float = 0
