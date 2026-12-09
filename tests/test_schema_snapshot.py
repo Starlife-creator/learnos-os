@@ -20,7 +20,7 @@ _TMP = Path(__file__).resolve().parent / ".tmp"
 _TMP.mkdir(exist_ok=True)
 
 # 拆分前基线（空库全量 init 后的规范化 schema 转储 sha256）
-BASELINE_SHA256 = "0595af6512a7224e55f35c7881fcb7ed11a4b2bb7d6e7f84d112134516e21e04"  # v39（挖空卡列）后的基线
+BASELINE_SHA256 = "106974ea3ff0e2f95105b5c91de8121541093f975479830be7fe67f2ae1e44b2"  # v40（reviews.completed_at）后的基线
 
 
 def _schema_dump() -> str:
