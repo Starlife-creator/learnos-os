@@ -327,6 +327,16 @@ def restore_backup(raw: str) -> dict[str, Any]:
                     else:
                         conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES (?, ?)",
                                      (t, target))
+    # R3 审计 F11：回填全程 FK 关闭，旧实现恢复后从不校验引用完整性，
+    # 损坏/跨版本备份可留下悬空引用且无任何提示。恢复末尾跑一次
+    # foreign_key_check，违规按表计数随结果回传（不回滚：现库已备份
+    # 为 .bak，用户可据提示决定是否改用其他备份）。
+    fk_violations: dict[str, int] = {}
+    with db() as conn:
+        for vr in conn.execute("PRAGMA foreign_key_check").fetchall():
+            fk_violations[str(vr[0])] = fk_violations.get(str(vr[0]), 0) + 1
+    if fk_violations:
+        LOG.warning("还原后外键违规（按表计数）: %s", fk_violations)
     LOG.info("还原完成: %s", counts)
     # C1：向调用方可见的完整性状态（旧格式缺 sha256 时为 unchecked，不再只是静默日志）
     # R2-4 配套：恢复整表重写了 settings，fsrs_bridge 的保持率缓存必须失效
@@ -334,7 +344,8 @@ def restore_backup(raw: str) -> dict[str, Any]:
 
     _invalidate_retention_cache()
     return {"restored": counts, "integrity": integrity,
-            "dropped_columns": dropped_columns, "tables_absent": tables_absent}
+            "dropped_columns": dropped_columns, "tables_absent": tables_absent,
+            "fk_violations": fk_violations}
 
 
 # 时间戳候选列（新旧判定）：按优先级取行内第一个存在的列做字符串比较
@@ -436,10 +447,15 @@ def merge_backup(raw: str) -> dict[str, Any]:
                     merged[t] = counts
         finally:
             conn.execute("PRAGMA foreign_keys = ON")
+        fk_violations = {}
+        for vr in conn.execute("PRAGMA foreign_key_check").fetchall():
+            fk_violations[str(vr[0])] = fk_violations.get(str(vr[0]), 0) + 1
+    if fk_violations:
+        LOG.warning("合并后外键违规（按表计数）: %s", fk_violations)
     LOG.info("增量合并完成: %s（跳过表 %s）", merged, tables_skipped)
     # R2-4 配套：合并可能改写 settings，fsrs_bridge 的保持率缓存必须失效
     from fsrs_bridge import _invalidate_retention_cache
 
     _invalidate_retention_cache()
     return {"merged": merged, "tables_skipped": tables_skipped,
-            "integrity": integrity}
+            "integrity": integrity, "fk_violations": fk_violations}

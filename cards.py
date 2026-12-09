@@ -187,13 +187,18 @@ def _norm_dense(text: str) -> str:
 # 校验指纹，trash 恢复等绕过本模块的写入会被指纹发现并触发重建（应用
 # 内改 cue 的唯一入口 create_card 会显式作废索引，故指纹不含 cue 内容
 # 项）；本模块的 create/delete 则增量维护索引与指纹，避免导入途中重建。
-_DUP_INDEX: dict[str, tuple[tuple[int, int], dict[str, list[int]]]] = {}
+_DUP_INDEX: dict[str, tuple[tuple[int, int, int], dict[str, list[int]]]] = {}
 
 
-def _dup_fingerprint(subject: str) -> tuple[int, int]:
-    r = row("SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS mx "
+def _dup_fingerprint(subject: str) -> tuple[int, int, int]:
+    # R3 审计 F7：指纹旧口径只有 (count, max id)——回收站恢复一张卡时若
+    # 只改了 cue 内容（行数与最大 id 都不变），指纹纹丝不动，过期索引被
+    # 当作新鲜继续使用，查重会漏检。加入 cue 总长度作为廉价内容信号；
+    # 等长替换仍不可检出，属已知残余风险（见审计报告）。
+    r = row("SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS mx, "
+            "COALESCE(SUM(LENGTH(cue)), 0) AS tl "
             "FROM cards WHERE subject = ?", (subject,))
-    return (int(r["n"]), int(r["mx"]))
+    return (int(r["n"]), int(r["mx"]), int(r["tl"]))
 
 
 def _dup_index(subject: str) -> dict[str, list[int]]:
@@ -320,15 +325,24 @@ def create_card(card_id: int | None, subject: str, concept_id: int, cue: str, an
         raise ValueError("image_path 必须为 media/ 相对路径")
     occ_json = json.dumps(validate_occlusions(occlusions), ensure_ascii=False)
     old_subject = None
+    prev_due = _due_today()
     if card_id:
-        prev = row("SELECT subject FROM cards WHERE id = ?", (card_id,))
-        old_subject = prev["subject"] if prev else None
+        prev = row("SELECT subject, status, due_date FROM cards WHERE id = ?", (card_id,))
+        if prev is None:
+            # 旧实现对不存在的 id 静默 UPDATE 0 行却返回成功，调用方以为
+            # 已保存（R3 审计 F6）。
+            raise ValueError(f"卡片 #{card_id} 不存在，无法更新")
+        old_subject = prev["subject"]
+        # 只有草稿转正才把到期日重置为今天；编辑已启用卡时旧实现会无声
+        # 把 due_date 拉回今天且不重置 FSRS 状态，排期被打乱（R3 F6）。
+        if prev["status"] != "draft":
+            prev_due = prev["due_date"] or _due_today()
     with DB_LOCK, db() as conn:
         if card_id:
             conn.execute(
                 "UPDATE cards SET subject = ?, concept_id = ?, kind = ?, cue = ?, answer = ?, "
                 "status = ?, source = ?, due_date = ?, image_path = ?, occlusions = ? WHERE id = ?",
-                (subject, int(concept_id or 0), kind, cue, answer, s, source, _due_today(),
+                (subject, int(concept_id or 0), kind, cue, answer, s, source, prev_due,
                  img, occ_json, card_id))
             result = int(card_id)
         else:
@@ -495,6 +509,10 @@ def review_card(card_id: int, rating: int) -> dict[str, Any]:
     card = row("SELECT * FROM cards WHERE id = ?", (card_id,))
     if not card:
         raise ValueError("卡片不存在")
+    if card["status"] != "active":
+        # 草稿/停用卡不应被评分推进排期（R3 审计 F8）：旧实现对任何状态
+        # 的卡都写评分日志并改 due_date，草稿卡会被悄悄排进复习流。
+        raise ValueError(f"卡片当前状态为 {card['status']}，不可评分")
     rating = max(1, min(4, int(rating or 2)))
     # 调度统一走 scheduler（与题目复习同一实现，ADR 0007）
     result = schedule_review(
@@ -542,6 +560,11 @@ def review_card(card_id: int, rating: int) -> dict[str, Any]:
             "state = ?, stability = ?, difficulty = ?, last_review = ? WHERE id = ?",
             (next_due, result.interval_days, result.ease_factor, result.repetition,
              fs_state, fs_stability, fs_difficulty, local_today().isoformat(), card_id))
+    try:
+        from gamification import record as gamify_record
+        gamify_record(rating)  # 与题目复习同一游戏化口径（R3 审计 F9）
+    except Exception as exc:
+        LOG.debug("卡片游戏化记录失败（可忽略）: %s", exc)
     # Phase 2：卡片评分实时回写图谱掌握度（双驱动）
     try:
         graph.update_progress(card["subject"], force=True, entry_point="card",

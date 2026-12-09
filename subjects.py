@@ -24,12 +24,17 @@ SCOPE_TABLES: dict[str, list[str]] = {
     "graph": ["concept_links", "concepts", "seed_versions"],
     # 题库维度：题目 + 评分
     "bank": ["bank_scores", "bank_problems"],
-    # 个人学习数据维度：错题本/口试 + 掌握度日志 + 打卡
-    "personal": ["study_checkins", "mastery_log", "problems"],
+    # 个人学习数据维度：复习/提示（经 problems 子查询定位，须排在 problems
+    # 之前）+ 错题本 + 掌握度日志 + 打卡 + 闪卡 + 教材 + 掌握度事件。
+    # R3 审计 F4：旧清单漏了 cards/materials/mastery_events 与 problems 的
+    # 子表 reviews/hints——full 自称「删该学科一切」却留下一批孤儿行。
+    "personal": ["reviews", "hints", "study_checkins", "mastery_log",
+                 "mastery_events", "cards", "materials", "problems"],
 }
 FULL_TABLES = ["concept_links", "concepts", "seed_versions",
                "bank_scores", "bank_problems",
-               "study_checkins", "mastery_log", "problems", "subjects"]
+               "reviews", "hints", "study_checkins", "mastery_log",
+               "mastery_events", "cards", "materials", "problems", "subjects"]
 SCOPES = ("full", "graph", "bank", "personal")
 
 
@@ -118,6 +123,13 @@ def delete(subject_id: str, scope: str = "full") -> dict[str, Any]:
                     "(SELECT id FROM concepts WHERE subject = ?) "
                     "OR concept_b IN (SELECT id FROM concepts WHERE subject = ?)",
                     (subject_id, subject_id))
+            elif tbl in ("reviews", "hints"):
+                # reviews/hints 无 subject 列，经 problems 子查询定位；
+                # 清单顺序保证它们排在 problems 之前执行。
+                cur = conn.execute(
+                    f"DELETE FROM {tbl} WHERE problem_id IN "
+                    "(SELECT id FROM problems WHERE subject = ?)",
+                    (subject_id,))
             else:
                 cur = conn.execute(f"DELETE FROM {tbl} WHERE subject = ?", (subject_id,))
             deleted[tbl] = cur.rowcount
