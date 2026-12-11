@@ -182,7 +182,7 @@ def _inline(text: str, wiki: dict[str, str] | None = None) -> str:
     wiki：概念名 → 跳转 URL 的映射（[[双链]]）。None 时 [[x]] 原样保留；
     给出但未命中 → 渲染为虚线 missing span（待人工挂载，不自动猜别名）。
     """
-    text = escape(text, quote=False)
+    text = escape(text, quote=True)
     codes: list[str] = []
 
     def _stash(m: re.Match) -> str:
@@ -221,8 +221,12 @@ def _inline(text: str, wiki: dict[str, str] | None = None) -> str:
     text = _BOLD_RE.sub(lambda m: f"<strong>{m.group(1) or m.group(2)}</strong>", text)
     text = _ITALIC_RE.sub(lambda m: f"<em>{m.group(1) or m.group(2)}</em>", text)
     text = _STRIKE_RE.sub(lambda m: f"<s>{m.group(1)}</s>", text)
-    # 恢复代码段（占位符本身来自转义后的原文，不会与正文冲突）
-    text = re.sub(r"\x00(\d+)\x00", lambda m: codes[int(m.group(1))], text)
+    # 恢复代码段（占位符序号越界时原样保留，避免恶意构造的序号触发 IndexError）
+    def _restore(m: re.Match) -> str:
+        idx = int(m.group(1))
+        return codes[idx] if idx < len(codes) else m.group(0)
+
+    text = re.sub(r"\x00(\d+)\x00", _restore, text)
     return text
 
 
